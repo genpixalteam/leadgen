@@ -1,0 +1,64 @@
+param(
+    [string]$Market = "Vadodara, Gujarat, India",
+    [string]$Vertical = "web_design",
+    [string]$Name = "",
+    [int]$Limit = 0,
+    [string[]]$Category = @(),
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs = @()
+)
+
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LeadgenExe = Join-Path $Root ".venv\Scripts\leadgen.exe"
+$ExportsDir = Join-Path $Root "data\exports"
+
+if (-not (Test-Path $LeadgenExe)) {
+    throw "leadgen.exe not found at $LeadgenExe"
+}
+
+if (-not (Test-Path $ExportsDir)) {
+    New-Item -ItemType Directory -Path $ExportsDir -Force | Out-Null
+}
+
+if ([string]::IsNullOrWhiteSpace($Name)) {
+    $safeMarket = ($Market -replace '[^a-zA-Z0-9]+', '_').Trim('_').ToLower()
+    if ([string]::IsNullOrWhiteSpace($safeMarket)) { $safeMarket = "leads" }
+    $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $Name = "${safeMarket}_${Vertical}_${stamp}"
+}
+
+$OutStem = Join-Path $ExportsDir $Name
+
+$cmdArgs = @(
+    "--vertical", $Vertical,
+    "--market", $Market,
+    "--out", $OutStem,
+    "--format", "json"
+)
+
+if ($Limit -gt 0) {
+    $cmdArgs += @("--limit", $Limit.ToString())
+}
+
+if ($Category.Count -gt 0) {
+    $cmdArgs += "--category"
+    $cmdArgs += $Category
+}
+
+if ($ExtraArgs.Count -gt 0) {
+    $cmdArgs += $ExtraArgs
+}
+
+Write-Host "Running: leadgen $($cmdArgs -join ' ')"
+& $LeadgenExe @cmdArgs
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
+
+Write-Host ""
+Write-Host "Generated files:"
+Write-Host "  $OutStem.xlsx"
+Write-Host "  ${OutStem}_crm.csv"
+Write-Host "  $OutStem.json"

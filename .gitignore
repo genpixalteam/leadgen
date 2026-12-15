@@ -1,0 +1,24 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Generated lead data, state & send logs
+data/exports/
+data/sent_log.csv
+data/rotation_state.json
+
+# Vite / React UI
+ui/node_modules/
+ui/dist/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
