@@ -1,0 +1,32 @@
+{
+  "cities": [
+    "Vadodara, Gujarat, India",
+    "Anand, Gujarat, India",
+    "Bharuch, Gujarat, India",
+    "Surat, Gujarat, India",
+    "Ahmedabad, Gujarat, India",
+    "Rajkot, Gujarat, India"
+  ],
+  "sources": [
+    "osm",
+    "overture"
+  ],
+  "verticals": [
+    "web_design",
+    "no_ssl",
+    "outdated_site",
+    "booking_gap"
+  ],
+  "daily_categories": {
+    "0": "restaurant",
+    "1": "salon",
+    "2": "dentist",
+    "3": "clinic",
+    "4": "auto_repair",
+    "5": "gym",
+    "6": "real_estate"
+  },
+  "limit": 200,
+  "enrich_cap": 50,
+  "min_leads_threshold": 5
+}

@@ -13,6 +13,7 @@ __pycache__/
 data/exports/
 data/sent_log.csv
 data/rotation_state.json
+data/signature_preview.html
 
 # Vite / React UI
 ui/node_modules/

@@ -4,109 +4,88 @@ All commands can be run from **Git Bash** (`MINGW64`) or **PowerShell**.
 
 ---
 
-## 1. Git Bash (`MINGW64`) — One-Command Runner (`./generate.sh`)
+## 1. Visual Dashboard (Vite + React UI)
 
-From `/d/leadgen`:
+Browse all `.xlsx` files in `D:\leadgen\data\exports\`, inspect eligible/excluded leads, edit templates or customize with Gemini, and manually send via Gmail:
 
 ```bash
-# Default run (Vadodara, Gujarat, India | web_design vertical)
-./generate.sh
+# Git Bash (from /d/leadgen)
+./dashboard.sh
+```
 
-# With limit and custom filename
+```powershell
+# PowerShell
+D:\leadgen\dashboard.ps1
+```
+
+Then open `http://localhost:5173` in your browser.
+
+---
+
+## 2. Daily Exhaustion-Aware Lead Rotation (`./daily.sh`)
+
+Runs with `--limit 200 --enrich-cap 50 --exclude-seen`, rotates categories daily (`rotation.json`), and automatically falls back across `osm <-> overture` -> `next city` -> `next vertical` when a pool runs dry:
+
+```bash
+# Run today's rotated batch
+./daily.sh
+
+# Preview today's planned slot without running
+./daily.sh --dry-run
+
+# Run today's batch and preview cold emails (dry-run)
+./daily.sh --mail
+
+# Run today's batch and send via Gmail
+./daily.sh --mail --send
+```
+
+PowerShell equivalent: `D:\leadgen\daily.ps1`
+
+---
+
+## 3. Cold Email Outreach (`./mail.sh`)
+
+Reads any `.xlsx` (auto-pairing with `*_crm.csv`), excludes non-commercial categories & big chains/giants (`data/exclude_brands.txt`), and skips already-sent addresses (`data/sent_log.csv`).
+
+### Gmail Setup (`D:\leadgen\.env`)
+
+1. Enable **2-Step Verification** on your Google account.
+2. Generate a **16-character App Password** at `https://myaccount.google.com/apppasswords`.
+3. Copy `D:\leadgen\.env.example` to `D:\leadgen\.env` and fill in:
+   - `GMAIL_USER=your.name@gmail.com`
+   - `GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx`
+   - `SENDER_NAME=Your Name`
+   - Optional: `GEMINI_API_KEY=...` (for `--use-gemini` / UI customization)
+
+### Mail Commands
+
+```bash
+# Dry-run preview (sends nothing)
+./mail.sh --input data/exports/vadodara_leads.xlsx
+
+# Preview with Gemini-customized copy
+./mail.sh --input data/exports/vadodara_leads.xlsx --limit 5 --use-gemini
+
+# Send 1 test email to your own inbox
+./mail.sh --input data/exports/vadodara_leads.xlsx --limit 1 --test-to your.name@gmail.com --send
+
+# Send up to 10 Tier-A emails via Gmail (15s delay between sends)
+./mail.sh --input data/exports/vadodara_leads.xlsx --tier A --limit 10 --delay 15 --send
+```
+
+PowerShell equivalent: `D:\leadgen\mail.ps1 --input D:\leadgen\data\exports\vadodara_leads.xlsx`
+
+---
+
+## 4. Direct Single-Batch Generation (`./generate.sh` / `generate.ps1`)
+
+```bash
+# Fast Vadodara restaurants batch via OpenStreetMap (~45-60s)
+./generate.sh --vertical restaurants --limit 50 --name vadodara_food --sources osm
+
+# Default Vadodara web_design batch
 ./generate.sh --limit 50 --name vadodara_leads
-
-# Custom city, vertical, or extra flags
-./generate.sh --market "Surat, Gujarat, India" --limit 50 --name surat_leads --strict
 ```
 
----
-
-## 2. PowerShell — One-Command Runner (`generate.ps1`)
-
-Generates `.xlsx`, `_crm.csv`, and `.json` files in `D:\leadgen\data\exports\`.
-
-```powershell
-# Default run (Vadodara, Gujarat, India | web_design vertical)
-D:\leadgen\generate.ps1
-```
-
-### Common Options
-
-```powershell
-# Custom city / market
-D:\leadgen\generate.ps1 -Market "Surat, Gujarat, India"
-
-# Custom output filename stem (writes surat_web.xlsx, surat_web_crm.csv, surat_web.json)
-D:\leadgen\generate.ps1 -Market "Surat, Gujarat, India" -Name surat_web
-
-# Cap number of businesses collected
-D:\leadgen\generate.ps1 -Market "Vadodara, Gujarat, India" -Limit 50
-
-# Filter by specific business categories
-D:\leadgen\generate.ps1 -Market "Vadodara, Gujarat, India" -Category restaurant clinic salon -Limit 40
-
-# Use a different vertical (run `leadgen.exe --list` to see all 20 verticals)
-D:\leadgen\generate.ps1 -Market "Vadodara, Gujarat, India" -Vertical restaurants -Limit 50
-
-# Pass extra leadgen flags (e.g., --strict, --no-enrich, --exclude-seen)
-D:\leadgen\generate.ps1 -Market "Vadodara, Gujarat, India" -Limit 50 --strict --exclude-seen
-```
-
----
-
-## 2. Direct `leadgen.exe` CLI Commands
-
-### List Verticals & Saved Markets
-
-```powershell
-# List all available verticals
-D:\leadgen\.venv\Scripts\leadgen.exe --list
-
-# List saved named markets
-D:\leadgen\.venv\Scripts\leadgen.exe --list-markets
-```
-
-### Run Offline Demo
-
-```powershell
-# Run full pipeline on bundled sample data (no internet required)
-D:\leadgen\.venv\Scripts\leadgen.exe --demo --out D:\leadgen\data\exports\demo_run
-```
-
-### Custom Pipeline Runs
-
-```powershell
-# Full run with JSON + XLSX + CRM CSV output
-D:\leadgen\.venv\Scripts\leadgen.exe --vertical web_design --market "Vadodara, Gujarat, India" --out D:\leadgen\data\exports\vadodara_leads --format json
-
-# Dry run (collect + dedupe counts only, no enrichment or export)
-D:\leadgen\.venv\Scripts\leadgen.exe --vertical web_design --market "Vadodara, Gujarat, India" --count
-
-# Skip website enrichment (faster)
-D:\leadgen\.venv\Scripts\leadgen.exe --vertical web_design --market "Vadodara, Gujarat, India" --no-enrich --limit 100 --out D:\leadgen\data\exports\vadodara_fast
-
-# Deep contact extraction + strict qualification + skip previously exported leads
-D:\leadgen\.venv\Scripts\leadgen.exe --vertical web_design --market "Vadodara, Gujarat, India" --deep-contacts --strict --exclude-seen --out D:\leadgen\data\exports\vadodara_strict
-
-# Choose specific data sources (e.g., osm, overture, foursquare, wikidata)
-D:\leadgen\.venv\Scripts\leadgen.exe --vertical web_design --market "Vadodara, Gujarat, India" --sources osm overture --out D:\leadgen\data\exports\vadodara_osm
-```
-
-### Extra Output Formats (`--format`)
-
-Available formats alongside the default `_crm.csv` and `.xlsx`:
-- `json` — JSON array
-- `jsonl` — JSON Lines
-- `vcard` — `.vcf` contacts file
-- `per-tier` — separate `_A.csv`, `_B.csv`, `_C.csv` files
-- `report` — `.leads.md` summary report
-
-```powershell
-D:\leadgen\.venv\Scripts\leadgen.exe --vertical web_design --market "Vadodara, Gujarat, India" --out D:\leadgen\data\exports\vadodara_full --format json vcard report
-```
-
-### Full Help
-
-```powershell
-D:\leadgen\.venv\Scripts\leadgen.exe --help
-```
+See [categories.md](file:///D:/leadgen/categories.md) for all 20 verticals and category keywords.

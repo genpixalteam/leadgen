@@ -1,0 +1,100 @@
+# One brand name or domain substring per line (case-insensitive).
+# Lines starting with # are ignored.
+# Added on top of leadgen's built-in chain list.
+
+# Food & Beverage Chains
+mcdonald
+domino
+pizza hut
+burger king
+kfc
+subway
+starbucks
+haldiram
+bikanervala
+barbeque nation
+wow momo
+faasos
+behrouz
+chai point
+cafe coffee day
+costa coffee
+dunkin
+baskin robbins
+giani
+
+# Retail, Fashion & Electronics
+reliance
+tata
+croma
+vijay sales
+dmart
+d-mart
+big bazaar
+spencer
+lifestyle
+pantaloons
+shoppers stop
+westside
+zudio
+max fashion
+tanishq
+caratlane
+kalyan jewellers
+malabar gold
+titan
+bata
+decathlon
+zara
+h&m
+uniqlo
+ikea
+
+# Banking, Finance & Insurance
+hdfc
+icici
+sbi
+state bank
+axis bank
+kotak
+indusind
+yes bank
+bajaj finserv
+lic
+muthoot
+
+# Healthcare & Pharma Chains
+apollo
+fortis
+max healthcare
+medanta
+manipal hospital
+medplus
+pharmeasy
+1mg
+lenskart
+dr lal pathlabs
+thyrocare
+
+# Hospitality & Travel
+oyo
+marriott
+hyatt
+hilton
+radisson
+taj hotel
+itc hotel
+lemon tree
+ginger hotel
+treebo
+fabhotel
+
+# Corporate / Platform Domains
+zomato.com
+swiggy.com
+blinkit.com
+bigbasket.com
+amazon.
+flipkart.
+justdial.com
+indiamart.com

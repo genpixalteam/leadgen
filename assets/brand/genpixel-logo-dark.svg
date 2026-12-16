@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 112" fill="none">
+  <polygon points="26,42 48,29 48,57 26,70" fill="#10B981" />
+  <polygon points="48,29 74,42 50,56 48,57" fill="#059669" />
+  <polygon points="50,10 90,33 74,42 50,28 26,42 10,33" fill="#E4E8E5" />
+  <polygon points="10,33 26,42 26,70 10,79" fill="#F4F6F4" />
+  <polygon points="10,79 26,70 50,84 50,102" fill="#F4F6F4" />
+  <polygon points="50,102 50,84 74,70 90,79" fill="#E4E8E5" />
+  <polygon points="50,56 74,42 90,51 90,79 74,70 74,56" fill="#F4F6F4" />
+  <text x="114" y="72" fill="#F4F6F4" font-family="Plus Jakarta Sans, system-ui, sans-serif" font-size="48" font-weight="700" letter-spacing="-1.5">Genpixel</text>
+</svg>
