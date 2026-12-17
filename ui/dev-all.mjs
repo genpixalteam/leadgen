@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const serverPy = path.join(rootDir, "server.py");
+const backendDir = path.join(rootDir, "backend");
 const venvPython = path.join(
   rootDir,
   ".venv",
@@ -22,7 +22,7 @@ let debounceTimer = null;
 
 function startApi() {
   if (shuttingDown) return;
-  apiProc = spawn(pythonExe, [serverPy], {
+  apiProc = spawn(pythonExe, ["-m", "backend.api.server"], {
     cwd: rootDir,
     stdio: "inherit",
   });
@@ -73,7 +73,8 @@ function shutdown(exitCode = 0) {
 process.on("SIGINT", () => shutdown(0));
 process.on("SIGTERM", () => shutdown(0));
 
-fs.watch(rootDir, { persistent: true }, (_event, filename) => {
+const watchTarget = fs.existsSync(backendDir) ? backendDir : rootDir;
+fs.watch(watchTarget, { recursive: true, persistent: true }, (_event, filename) => {
   if (!filename || !filename.endsWith(".py")) return;
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
