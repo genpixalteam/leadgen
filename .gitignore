@@ -19,6 +19,9 @@ data/outreach_queue.json
 data/outreach_queue.tmp
 data/settings.json
 data/do_not_email.csv
+data/*.db
+data/*.db-wal
+data/*.db-shm
 
 # Vite / React UI
 ui/node_modules/
