@@ -39,8 +39,10 @@ $cmdArgs = @(
     "--vertical", $Vertical,
     "--market", $Market,
     "--out", $OutStem,
-    "--format", "json"
+    "--format", "json",
+    "--deep-contacts"
 )
+$env:LEADGEN_EMAIL_CONTACT_CRAWL = "1"
 
 if ($Limit -gt 0) {
     $cmdArgs += @("--limit", $Limit.ToString())

@@ -150,8 +150,16 @@ def load_exclude_brands(path: Path = EXCLUDE_BRANDS_PATH) -> list[str]:
     return items
 
 
+def _is_default_sent_log(path: Path | None) -> bool:
+    return path is None or Path(path).resolve() == SENT_LOG_PATH.resolve()
+
+
 def load_sent_emails(path: Path = SENT_LOG_PATH) -> set[str]:
     """Return lowercased email addresses already successfully sent."""
+    if _is_default_sent_log(path):
+        import lead_store
+
+        return lead_store.get_sent_emails_set()
     if not path.exists():
         return set()
     sent: set[str] = set()
@@ -165,7 +173,12 @@ def load_sent_emails(path: Path = SENT_LOG_PATH) -> set[str]:
 
 
 def append_sent_log(entry: dict[str, str], path: Path = SENT_LOG_PATH) -> None:
-    """Append a single send record to data/sent_log.csv."""
+    """Append a single send record to SQLite (default) or a custom CSV path."""
+    if _is_default_sent_log(path):
+        import lead_store
+
+        lead_store.add_sent_log(entry)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not path.exists() or path.stat().st_size == 0
     with path.open("a", encoding="utf-8", newline="") as f:

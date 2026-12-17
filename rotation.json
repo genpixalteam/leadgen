@@ -8,14 +8,15 @@
     "Rajkot, Gujarat, India"
   ],
   "sources": [
-    "osm",
-    "overture"
+    "overture",
+    "osm"
   ],
   "verticals": [
     "web_design",
-    "no_ssl",
     "outdated_site",
-    "booking_gap"
+    "no_ssl",
+    "booking_gap",
+    "ecommerce_ready"
   ],
   "daily_categories": {
     "0": "restaurant",
@@ -27,6 +28,6 @@
     "6": "real_estate"
   },
   "limit": 200,
-  "enrich_cap": 50,
+  "enrich_cap": 100,
   "min_leads_threshold": 5
 }

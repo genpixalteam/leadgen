@@ -2,17 +2,23 @@ import React, { useEffect, useMemo, useState } from "react";
 
 async function apiJson(url, options) {
   const res = await fetch(url, options);
-  const raw = await res.text();
+  const rawText = await res.text();
   let data = null;
-  if (raw && raw.trim()) {
+  if (rawText && rawText.trim()) {
     try {
-      data = JSON.parse(raw);
+      data = JSON.parse(rawText);
     } catch {
-      throw new Error(`HTTP ${res.status}: ${raw.slice(0, 200)}`);
+      if (!res.ok) {
+        console.error(`[API Error] ${options?.method || "GET"} ${url} -> ${res.status}:`, rawText);
+        throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 200)}`);
+      }
+      throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 200)}`);
     }
   }
   if (!res.ok) {
-    throw new Error((data && data.error) || `HTTP ${res.status}`);
+    const msg = (data && (data.error || data.detail)) || `HTTP ${res.status}`;
+    console.error(`[API Error] ${options?.method || "GET"} ${url} -> ${res.status}:`, data);
+    throw new Error(msg);
   }
   if (!data) {
     throw new Error(`Empty response from server (HTTP ${res.status})`);
@@ -43,6 +49,10 @@ export default function App() {
   const [suppressionList, setSuppressionList] = useState([]);
 
   const [filterMode, setFilterMode] = useState("eligible");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [outreachStatusFilter, setOutreachStatusFilter] = useState("");
+  const [analytics, setAnalytics] = useState(null);
+  const [waDraftOverride, setWaDraftOverride] = useState("");
   const [search, setSearch] = useState("");
   const [checkedIndices, setCheckedIndices] = useState(new Set());
   const [activeIndex, setActiveIndex] = useState(null);
@@ -70,6 +80,7 @@ export default function App() {
   const [genEnrichCap, setGenEnrichCap] = useState(50);
   const [genExcludeSeen, setGenExcludeSeen] = useState(true);
   const [busy, setBusy] = useState("");
+  const [genProgress, setGenProgress] = useState(null);
   const [notice, setNotice] = useState(null);
 
   async function refreshAll(preferFile) {
@@ -90,11 +101,9 @@ export default function App() {
     setQueueData(qRes);
     setSuppressionList(supRes.items || []);
 
-    const target = preferFile || selectedFile || exp.files?.[0]?.name || "";
-    if (target) {
-      setSelectedFile(target);
-      await loadFileLeads(target);
-    }
+    const target = "__all__";
+    setSelectedFile(target);
+    await loadFileLeads(target);
   }
 
   async function loadFileLeads(filename) {
@@ -120,9 +129,123 @@ export default function App() {
     }
   }
 
+  async function loadAnalytics() {
+    try {
+      const data = await apiJson("/api/crm/analytics");
+      setAnalytics(data);
+    } catch {
+      // ignore if DB empty
+    }
+  }
+
+  async function enrichSingleLead(leadId) {
+    if (!leadId) return;
+    setBusy("Enriching contact pages & emails...");
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_id: leadId }),
+      });
+      const updated = res.enriched?.[0];
+      setNotice({
+        type: "success",
+        text: updated?.primary_email
+          ? `Found email: ${updated.primary_email} (${updated.contact_status})`
+          : `Enrichment complete (${updated?.contact_status || "EMAIL_NOT_FOUND"}).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function markLeadStatus(leadId, status, channel = "manual") {
+    if (!leadId) return;
+    setBusy(`Marking lead as ${status}...`);
+    try {
+      await apiJson("/api/crm/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_id: leadId, status, channel }),
+      });
+      setNotice({ type: "success", text: `Lead marked as ${status.replace("_", " ")}.` });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function deleteExportFile(filename, deleteAll = false) {
+    const msg = deleteAll
+      ? "Delete ALL export files (.xlsx, .csv, .json) from data/exports?"
+      : `Delete ${filename} and its paired CSV/JSON files?`;
+    if (!window.confirm(msg)) return;
+    setBusy(deleteAll ? "Deleting all exports..." : `Deleting ${filename}...`);
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/exports/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(deleteAll ? { all: true } : { file: filename }),
+      });
+      if (deleteAll || selectedFile === filename) {
+        setSelectedFile("");
+        setLeadsData({ counts: {}, leads: [] });
+        setActiveIndex(null);
+      }
+      setNotice({ type: "success", text: `Deleted ${res.deleted?.length || 0} file(s).` });
+      await refreshAll(deleteAll || selectedFile === filename ? "" : selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function deleteSentLogEntry(entry, deleteAll = false) {
+    const msg = deleteAll
+      ? "Clear ALL entries from Sent Log?"
+      : `Remove ${entry.email} (${entry.business}) from Sent Log?`;
+    if (!window.confirm(msg)) return;
+    setBusy(deleteAll ? "Clearing sent log..." : "Removing sent entry...");
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/sent-log/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          deleteAll ? { all: true } : { timestamp: entry.timestamp, email: entry.email }
+        ),
+      });
+      setNotice({ type: "success", text: `Removed ${res.removed || 0} sent log entry(ies).` });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
   useEffect(() => {
     refreshAll().catch((err) => setNotice({ type: "error", text: err.message }));
+    loadAnalytics();
   }, []);
+
+  const availableCategories = useMemo(() => {
+    const s = new Set();
+    for (const l of leadsData.leads || []) {
+      if (l.category) s.add(l.category);
+    }
+    return Array.from(s).sort();
+  }, [leadsData.leads]);
 
   const filteredLeads = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -131,13 +254,20 @@ export default function App() {
       if (filterMode === "needs_review" && l.excluded_reason !== "needs_review") return false;
       if (filterMode === "excluded" && l.eligible) return false;
       if (filterMode === "sent" && l.excluded_reason !== "already_sent") return false;
+      if (filterMode === "has_email" && !l.email) return false;
+      if (filterMode === "no_email" && l.email) return false;
+      if (filterMode === "has_whatsapp" && !l.whatsapp_number) return false;
+      if (filterMode === "high_quality" && Number(l.quality_score || 0) < 70) return false;
+      if (filterMode === "no_contact" && l.contact_status !== "NO_CONTACT_INFO") return false;
+      if (categoryFilter && l.category !== categoryFilter) return false;
+      if (outreachStatusFilter && (l.outreach_status || "new") !== outreachStatusFilter) return false;
       if (!q) return true;
-      return [l.business, l.short_name, l.category, l.city, l.email, l.why]
+      return [l.business, l.short_name, l.category, l.city, l.email, l.phone, l.why]
         .join(" ")
         .toLowerCase()
         .includes(q);
     });
-  }, [leadsData.leads, filterMode, search]);
+  }, [leadsData.leads, filterMode, categoryFilter, outreachStatusFilter, search]);
 
   const activeLead = useMemo(
     () => (leadsData.leads || []).find((l) => l.index === activeIndex) || null,
@@ -163,6 +293,57 @@ export default function App() {
         [activeLead.index]: { ...cur, ...patch, approved: "approved" in patch ? patch.approved : nextApproved },
       };
     });
+  }
+
+  async function deleteExportFile(filename, deleteAll = false) {
+    const msg = deleteAll
+      ? "Delete ALL export files (.xlsx, .csv, .json) from data/exports?"
+      : `Delete ${filename} and its paired CSV/JSON files?`;
+    if (!window.confirm(msg)) return;
+    setBusy(deleteAll ? "Deleting all exports..." : `Deleting ${filename}...`);
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/exports/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(deleteAll ? { all: true } : { file: filename }),
+      });
+      if (deleteAll || selectedFile === filename) {
+        setSelectedFile("");
+        setLeadsData({ counts: {}, leads: [] });
+        setActiveIndex(null);
+      }
+      setNotice({ type: "success", text: `Deleted ${res.deleted?.length || 0} file(s).` });
+      await refreshAll(deleteAll || selectedFile === filename ? "" : selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function deleteSentLogEntry(entry, deleteAll = false) {
+    const msg = deleteAll
+      ? "Clear ALL entries from Sent Log?"
+      : `Remove ${entry.email} (${entry.business}) from Sent Log?`;
+    if (!window.confirm(msg)) return;
+    setBusy(deleteAll ? "Clearing sent log..." : "Removing sent entry...");
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/sent-log/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          deleteAll ? { all: true } : { timestamp: entry.timestamp, email: entry.email }
+        ),
+      });
+      setNotice({ type: "success", text: `Removed ${res.removed || 0} sent log entry(ies).` });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
   }
 
   useEffect(() => {
@@ -549,7 +730,8 @@ export default function App() {
   async function generateDailyBatch() {
     const resolvedCategory = genCategory === "__custom__" ? genCustomCategory.trim() : genCategory;
     const resolvedCity = genCity === "__custom__" ? genCustomCity.trim() : genCity;
-    setBusy("Starting lead generation...");
+    setBusy("Generating leads...");
+    setGenProgress({ percent: 2, stage: "Starting lead generation...", detail: "" });
     setNotice(null);
     try {
       const startRes = await apiJson("/api/generate", {
@@ -562,22 +744,27 @@ export default function App() {
           vertical: genVertical,
           source: genSource,
           limit: Number(genLimit) || 200,
-          enrich_cap: Number(genEnrichCap) || 50,
+          enrich_cap: Number(genEnrichCap) || 100,
           exclude_seen: genExcludeSeen,
         }),
       });
       let res = startRes;
       if (startRes.running || startRes.started) {
         while (true) {
-          await new Promise((r) => setTimeout(r, 2000));
+          await new Promise((r) => setTimeout(r, 1000));
           const st = await apiJson("/api/generate/status");
-          if (st.progress) {
-            setBusy(`Generating leads: ${st.progress}`);
-          }
+          setGenProgress({
+            percent: st.percent || 0,
+            stage: st.stage || st.progress || "Running...",
+            detail: st.detail || "",
+          });
           if (!st.running) {
+            if (st.error) {
+              throw new Error(st.error);
+            }
             res = st.result || {};
             if (!res.ok) {
-              throw new Error(res.error || "Lead generation returned 0 leads with email.");
+              throw new Error(res.error || "Lead generation returned 0 leads.");
             }
             break;
           }
@@ -593,6 +780,7 @@ export default function App() {
       setNotice({ type: "error", text: err.message });
     } finally {
       setBusy("");
+      setGenProgress(null);
     }
   }
 
@@ -665,50 +853,35 @@ export default function App() {
             Generate Leads
           </button>
         </div>
-
-        <div className="card" style={{ flex: 1 }}>
-          <h3>Excel Exports ({exportsList.length})</h3>
-          <div className="export-list">
-            {exportsList.map((f) => (
-              <button
-                key={f.name}
-                className={`export-item ${selectedFile === f.name ? "active" : ""}`}
-                onClick={() => {
-                  setSelectedFile(f.name);
-                  loadFileLeads(f.name).catch((e) => setNotice({ type: "error", text: e.message }));
-                }}
-              >
-                <div className="export-name">{f.name}</div>
-                <div className="export-meta">{f.size_kb} KB {f.has_crm_csv ? "• CRM paired" : "• XLSX only"}</div>
-              </button>
-            ))}
-          </div>
-        </div>
       </aside>
 
       <main className="main">
         <div className="topbar">
           <div className="tabs">
             <button className={`btn ${tab === "outreach" ? "active" : ""}`} onClick={() => setTab("outreach")}>
-              Outreach & Preview
+              Leads
             </button>
             <button className={`btn ${tab === "queue" ? "active" : ""}`} onClick={() => setTab("queue")}>
-              Queue & Follow-ups ({(queueData.items || []).filter((i) => ["queued", "overdue", "ambiguous_review", "ooo_review", "interrupted"].includes(i.status)).length})
+              Queue ({(queueData.items || []).filter((i) => ["queued", "overdue", "ambiguous_review", "ooo_review", "interrupted"].includes(i.status)).length})
             </button>
             <button className={`btn ${tab === "suppression" ? "active" : ""}`} onClick={() => setTab("suppression")}>
-              Do-Not-Email ({suppressionList.length})
+              Blocked ({suppressionList.length})
             </button>
             <button className={`btn ${tab === "sent" ? "active" : ""}`} onClick={() => setTab("sent")}>
-              Sent Log ({sentLog.length})
+              Sent ({sentLog.length})
+            </button>
+            <button className={`btn ${tab === "analytics" ? "active" : ""}`} onClick={() => { setTab("analytics"); loadAnalytics(); }}>
+              Summary
             </button>
             <button className={`btn ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")}>
               Settings
             </button>
           </div>
-          <div className="stats">
-            <span>File: <strong>{selectedFile || "—"}</strong></span>
-            <span>Eligible: {leadsData.counts?.eligible ?? 0}</span>
-            <span>Needs review: {leadsData.counts?.needs_review ?? 0}</span>
+          <div className="stats" style={{ fontSize: 12 }}>
+            <span>Total: <strong>{leadsData.counts?.total ?? 0}</strong></span>
+            <span>Eligible: <strong>{leadsData.counts?.eligible ?? 0}</strong></span>
+            <span>WhatsApp: <strong>{leadsData.counts?.has_whatsapp ?? 0}</strong></span>
+            <span>Needs review: <strong>{leadsData.counts?.needs_review ?? 0}</strong></span>
           </div>
         </div>
 
@@ -720,33 +893,98 @@ export default function App() {
             </button>
           </div>
         )}
-        {busy && <div className="banner">{busy}</div>}
+        {busy && (
+          <div className="banner">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span>{genProgress ? `${genProgress.stage} (${genProgress.percent}%)` : busy}</span>
+              {genProgress && <strong>{genProgress.percent}%</strong>}
+            </div>
+            {genProgress && (
+              <div style={{ marginTop: 6, height: 6, background: "rgba(255,255,255,0.1)", borderRadius: 999, overflow: "hidden" }}>
+                <div
+                  style={{
+                    width: `${Math.max(2, Math.min(100, genProgress.percent))}%`,
+                    height: "100%",
+                    background: "var(--accent)",
+                    transition: "width 0.3s ease",
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
         {notice && <div className={`banner ${notice.type}`}>{notice.text}</div>}
 
         {tab === "outreach" && (
           <div className="workspace">
             <div>
-              <div className="toolbar">
-                {["eligible", "needs_review", "excluded", "sent", "all"].map((m) => (
-                  <button key={m} className={`btn ${filterMode === m ? "active" : ""}`} onClick={() => setFilterMode(m)}>
-                    {m.replace("_", " ")}
-                  </button>
-                ))}
-                <button
-                  className="btn"
-                  onClick={() => {
-                    const eligibleIndices = (leadsData.leads || []).filter((l) => l.eligible).map((l) => l.index);
-                    setCheckedIndices(new Set(eligibleIndices));
-                  }}
-                >
-                  Select Eligible
-                </button>
-                {checkedIndices.size > 0 && (
-                  <button className="btn" onClick={() => setCheckedIndices(new Set())}>
-                    Clear ({checkedIndices.size})
-                  </button>
-                )}
-                <input type="text" placeholder="Search business, city, email..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ flex: 1, minWidth: 140 }} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <input
+                    type="text"
+                    placeholder="Search business, city, email, phone..."
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    style={{ flex: 1, minWidth: 160 }}
+                  />
+                  <select value={filterMode} onChange={(e) => setFilterMode(e.target.value)} style={{ minWidth: 150 }}>
+                    <option value="eligible">Ready to Email ({leadsData.counts?.eligible ?? 0})</option>
+                    <option value="has_whatsapp">Has WhatsApp ({leadsData.counts?.has_whatsapp ?? 0})</option>
+                    <option value="high_quality">High Quality (70+)</option>
+                    <option value="needs_review">Needs Review ({leadsData.counts?.needs_review ?? 0})</option>
+                    <option value="all">All Leads ({leadsData.counts?.total ?? 0})</option>
+                  </select>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                    <button
+                      className="btn"
+                      style={{ padding: "4px 10px", fontSize: 12 }}
+                      onClick={() => {
+                        const eligibleIndices = (leadsData.leads || []).filter((l) => l.eligible).map((l) => l.index);
+                        setCheckedIndices(new Set(eligibleIndices));
+                      }}
+                    >
+                      Select Eligible
+                    </button>
+                    {checkedIndices.size > 0 && (
+                      <button className="btn" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => setCheckedIndices(new Set())}>
+                        Clear ({checkedIndices.size})
+                      </button>
+                    )}
+                    {(leadsData.leads || []).length > 0 && (
+                      <>
+                        <a
+                          className="btn"
+                          style={{ padding: "4px 10px", fontSize: 12 }}
+                          href="/api/leads/export.xlsx"
+                          download="genpixel_leads.xlsx"
+                        >
+                          Excel
+                        </a>
+                        <a
+                          className="btn"
+                          style={{ padding: "4px 10px", fontSize: 12 }}
+                          href="/api/leads/export.csv"
+                          download="genpixel_leads.csv"
+                        >
+                          CSV
+                        </a>
+                        <button
+                          className="btn"
+                          style={{ padding: "4px 10px", fontSize: 12, color: "#f87171" }}
+                          disabled={Boolean(busy)}
+                          onClick={() => deleteExportFile("", true)}
+                        >
+                          Delete All
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <span style={{ color: "var(--muted)", whiteSpace: "nowrap" }}>
+                    {filteredLeads.length} / {(leadsData.leads || []).length} leads
+                  </span>
+                </div>
               </div>
 
               <div className="table-wrap">
@@ -764,7 +1002,7 @@ export default function App() {
                     {filteredLeads.map((l) => {
                       const d = draftsByIndex[l.index];
                       return (
-                        <tr key={l.index} className={`lead-row ${activeIndex === l.index ? "selected-preview" : ""}`} onClick={() => setActiveIndex(l.index)}>
+                        <tr key={l.index} className={`lead-row ${activeIndex === l.index ? "selected-preview" : ""}`} onClick={() => { setActiveIndex(l.index); setWaDraftOverride(""); }}>
                           <td onClick={(e) => e.stopPropagation()}>
                             <input
                               type="checkbox"
@@ -780,16 +1018,34 @@ export default function App() {
                             />
                           </td>
                           <td>
-                            <div style={{ fontWeight: 600 }}>{l.short_name || l.business}</div>
+                            <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                              <span>{l.short_name || l.business}</span>
+                              {l.quality_score !== undefined && (
+                                <span className={`pill ${Number(l.quality_score) >= 75 ? "ok" : Number(l.quality_score) >= 55 ? "warn" : ""}`} style={{ fontSize: 10 }}>
+                                  {l.quality_score}
+                                </span>
+                              )}
+                            </div>
                             <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.why || "No verified observation"}</div>
                           </td>
                           <td>
                             <div>{l.industry}</div>
                             <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.city}</div>
                           </td>
-                          <td className="email-cell" title={l.email || ""}>{l.email || "—"}</td>
+                          <td className="email-cell" title={l.email || ""}>
+                            <div>{l.email || "EMAIL_NOT_FOUND"}</div>
+                            {l.whatsapp_number && (
+                              <div style={{ fontSize: 10, color: "#10b981" }}>
+                                WA: +{l.whatsapp_number} ({l.whatsapp_status === "verified_link" ? "verified" : "mobile"})
+                              </div>
+                            )}
+                          </td>
                           <td>
-                            {l.needs_review ? (
+                            {l.outreach_status && l.outreach_status !== "new" ? (
+                              <span className={`pill ${l.outreach_status === "interested" ? "ok" : l.outreach_status === "not_interested" ? "bad" : "warn"}`}>
+                                {l.outreach_status.replace("_", " ")}
+                              </span>
+                            ) : l.needs_review ? (
                               <span className="pill warn">Needs review</span>
                             ) : d?.approved ? (
                               <span className="pill ok">Approved</span>
@@ -808,21 +1064,101 @@ export default function App() {
             </div>
 
             <div className="preview-pane">
-              <div className="tabs" style={{ width: "100%", display: "flex", gap: 6 }}>
-                {[
-                  { id: "edit", label: "Edit Text" },
-                  { id: "desktop", label: "Desktop (560px)" },
-                  { id: "mobile", label: "Mobile (360px)" },
-                  { id: "plain", label: "Plain Text" },
-                ].map((m) => (
-                  <button key={m.id} className={`btn ${previewMode === m.id ? "active" : ""}`} style={{ flex: 1, fontSize: 12 }} onClick={() => setPreviewMode(m.id)}>
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
               {activeLead ? (
                 <>
+                  <div className="card" style={{ padding: "10px 12px", fontSize: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <strong style={{ fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {activeLead.business}
+                        </strong>
+                        <span className={`pill ${Number(activeLead.quality_score ?? activeLead.score) >= 75 ? "ok" : "warn"}`}>
+                          {activeLead.quality_score ?? activeLead.score}/100
+                        </span>
+                      </div>
+                      <select
+                        value={activeLead.outreach_status || "new"}
+                        onChange={(e) => markLeadStatus(activeLead.lead_id, e.target.value)}
+                        style={{ padding: "3px 8px", fontSize: 11 }}
+                        title="Outreach status"
+                      >
+                        <option value="new">Status: New</option>
+                        <option value="contacted">Status: Contacted</option>
+                        <option value="interested">Status: Interested</option>
+                        <option value="not_interested">Status: Not Interested</option>
+                      </select>
+                    </div>
+
+                    <div style={{ marginTop: 6, color: "var(--muted)", fontSize: 11 }}>
+                      {(activeLead.recommended_services || []).slice(0, 2).join(" • ") || "Website Design"}
+                      {activeLead.emails?.length > 1 && ` • ${activeLead.emails.length} emails`}
+                    </div>
+
+                    <div style={{ marginTop: 8, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      {activeLead.website && (
+                        <a className="btn" href={activeLead.website.startsWith("http") ? activeLead.website : `https://${activeLead.website}`} target="_blank" rel="noreferrer" style={{ padding: "4px 9px", fontSize: 11 }}>
+                          Visit Site
+                        </a>
+                      )}
+                      {activeLead.whatsapp_number && (
+                        <a
+                          className="btn primary"
+                          style={{ padding: "4px 9px", fontSize: 11 }}
+                          href={`https://wa.me/${activeLead.whatsapp_number}?text=${encodeURIComponent(waDraftOverride || activeLead.whatsapp_draft || "")}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={() => markLeadStatus(activeLead.lead_id, "contacted", "whatsapp")}
+                        >
+                          WhatsApp
+                        </a>
+                      )}
+                      {(activeLead.phone_e164 || activeLead.phone) && (
+                        <a className="btn" href={`tel:${activeLead.phone_e164 || activeLead.phone}`} style={{ padding: "4px 9px", fontSize: 11 }}>
+                          Call
+                        </a>
+                      )}
+                      {activeLead.website && (
+                        <button
+                          className="btn"
+                          style={{ padding: "4px 9px", fontSize: 11 }}
+                          disabled={Boolean(busy)}
+                          title="Crawl website (/contact, /about, footer) for emails, WhatsApp links, and audit signals"
+                          onClick={() => enrichSingleLead(activeLead.lead_id)}
+                        >
+                          {activeLead.email ? "Re-scan Site" : "Find Email"}
+                        </button>
+                      )}
+                    </div>
+
+                    {activeLead.whatsapp_number && (
+                      <details style={{ marginTop: 8 }}>
+                        <summary style={{ cursor: "pointer", color: "var(--muted)", fontSize: 11 }}>
+                          Edit WhatsApp message
+                        </summary>
+                        <textarea
+                          rows={2}
+                          style={{ width: "100%", fontSize: 11, marginTop: 6 }}
+                          value={waDraftOverride || activeLead.whatsapp_draft || ""}
+                          onChange={(e) => setWaDraftOverride(e.target.value)}
+                          placeholder="WhatsApp intro message..."
+                        />
+                      </details>
+                    )}
+                  </div>
+
+                  <div className="tabs" style={{ width: "100%", display: "flex", gap: 6 }}>
+                    {[
+                      { id: "edit", label: "Edit Text" },
+                      { id: "desktop", label: "Desktop" },
+                      { id: "mobile", label: "Mobile" },
+                      { id: "plain", label: "Plain Text" },
+                    ].map((m) => (
+                      <button key={m.id} className={`btn ${previewMode === m.id ? "active" : ""}`} style={{ flex: 1, fontSize: 12, padding: "5px 8px" }} onClick={() => setPreviewMode(m.id)}>
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
                     <span>
                       To: <strong>{activeLead.email || "No email"}</strong>
@@ -1150,31 +1486,106 @@ export default function App() {
         )}
 
         {tab === "sent" && (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Business</th>
-                  <th>Email</th>
-                  <th>Subject</th>
-                  <th>Status</th>
-                  <th>Source File</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sentLog.map((r, i) => (
-                  <tr key={i}>
-                    <td style={{ whiteSpace: "nowrap" }}>{(r.timestamp || "").slice(0, 19)}</td>
-                    <td>{r.business}</td>
-                    <td>{r.email}</td>
-                    <td>{r.subject}</td>
-                    <td><span className={`pill ${r.status === "sent" ? "ok" : "bad"}`}>{r.status}</span></td>
-                    <td>{r.source_file}</td>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: 13, color: "var(--muted)" }}>
+                {sentLog.length} recorded send(s) in data/sent_log.csv
+              </span>
+              {sentLog.length > 0 && (
+                <button
+                  className="btn"
+                  style={{ color: "#f87171" }}
+                  disabled={Boolean(busy)}
+                  onClick={() => deleteSentLogEntry({}, true)}
+                >
+                  Delete All Sent
+                </button>
+              )}
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Business</th>
+                    <th>Email</th>
+                    <th>Subject</th>
+                    <th>Status</th>
+                    <th>Source File</th>
+                    <th></th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {sentLog.map((r, i) => (
+                    <tr key={i}>
+                      <td style={{ whiteSpace: "nowrap" }}>{(r.timestamp || "").slice(0, 19)}</td>
+                      <td>{r.business}</td>
+                      <td>{r.email}</td>
+                      <td>{r.subject}</td>
+                      <td><span className={`pill ${r.status === "sent" ? "ok" : "bad"}`}>{r.status}</span></td>
+                      <td>{r.source_file}</td>
+                      <td>
+                        <button
+                          className="btn"
+                          style={{ padding: "2px 7px", fontSize: 11, color: "#f87171" }}
+                          disabled={Boolean(busy)}
+                          onClick={() => deleteSentLogEntry(r, false)}
+                        >
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "analytics" && (
+          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h3>Outreach Summary</h3>
+              <button className="btn" onClick={loadAnalytics}>Refresh</button>
+            </div>
+            {analytics ? (
+              <>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
+                  {[
+                    ["Total Leads", analytics.funnel?.total ?? 0],
+                    ["With Email", analytics.funnel?.with_email ?? 0],
+                    ["With WhatsApp", analytics.funnel?.with_whatsapp ?? 0],
+                    ["Contacted", `${analytics.funnel?.contacted ?? 0} (${analytics.funnel?.interested ?? 0} interested)`],
+                  ].map(([label, val]) => (
+                    <div key={label} className="card" style={{ padding: 12 }}>
+                      <div style={{ fontSize: 11, color: "var(--muted)" }}>{label}</div>
+                      <div style={{ fontSize: 20, fontWeight: 700, marginTop: 2 }}>{val}</div>
+                    </div>
+                  ))}
+                </div>
+                {(analytics.by_source || []).length > 0 && (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr><th>Source</th><th>Leads</th><th>Emails</th><th>WhatsApp</th></tr>
+                      </thead>
+                      <tbody>
+                        {(analytics.by_source || []).map((s) => (
+                          <tr key={s.source}>
+                            <td>{s.source}</td>
+                            <td>{s.total}</td>
+                            <td>{s.with_email}</td>
+                            <td>{s.with_whatsapp}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div style={{ color: "var(--muted)" }}>Open an export file first to view your outreach summary.</div>
+            )}
           </div>
         )}
 

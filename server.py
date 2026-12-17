@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import socket
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,16 +23,43 @@ ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+import contact_enricher  # noqa: E402
 import daily_leads  # noqa: E402
 import email_composer  # noqa: E402
+import lead_store  # noqa: E402
 import mailer  # noqa: E402
 import reply_parser  # noqa: E402
 import scheduler  # noqa: E402
+import scoring_v2  # noqa: E402
 import settings_store  # noqa: E402
 import signature  # noqa: E402
 import suppression  # noqa: E402
+import whatsapp_composer  # noqa: E402
 
 EXPORTS_DIR = ROOT_DIR / "data" / "exports"
+LOG_PATH = ROOT_DIR / "data" / "server.log"
+
+_GENERATE_LOCK = threading.Lock()
+_GENERATE_STATE: dict = {
+    "running": False,
+    "progress": "",
+    "percent": 0,
+    "stage": "",
+    "detail": "",
+    "result": None,
+    "error": "",
+}
+
+LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_PATH, encoding="utf-8"),
+        logging.StreamHandler(sys.stderr),
+    ],
+)
+logger = logging.getLogger("leadgen.server")
 
 _GENERATE_LOCK = threading.Lock()
 _GENERATE_STATE: dict = {"running": False, "progress": "", "result": None}
@@ -93,14 +122,59 @@ def _list_exports() -> list[dict]:
 
 
 def _get_leads(filename: str) -> dict:
-    path = _safe_export_path(filename)
-    rows = mailer.load_leads(path)
     cfg = settings_store.load_settings()
     sent_emails = mailer.load_sent_emails()
     extra_brands = mailer.load_exclude_brands()
 
+    if filename == "__all__":
+        db_leads = lead_store.list_leads(
+            sender_name=str(cfg.get("sender_name") or "GenPixel Team"),
+        )["leads"]
+        rows = [
+            {
+                "Business": l["name"],
+                "Category": l["category"],
+                "City": l["city"],
+                "Address": l["address"],
+                "Website": l["website"],
+                "Phone": l["phone_e164"] or l["phone_raw"],
+                "Email": l["primary_email"],
+                "email_status": "deliverable" if l["primary_email_status"] in ("verified", "unverified") else l["primary_email_status"],
+                "Tier": l["tier"],
+                "Score": str(l["quality_score"]),
+                "Why a lead": l["why"],
+                "Pitch": l["pitch"],
+                "owner_name": l["owner_name"],
+                "Source": l["source"],
+                "Source URL": l["source_url"],
+            }
+            for l in db_leads
+        ]
+        stored_map = {l["id"]: l for l in db_leads}
+        file_label = "All Saved Leads (DB)"
+    else:
+        path = _safe_export_path(filename)
+        rows = mailer.load_leads(path)
+        lead_store.upsert_leads_from_rows(rows, source_file=path.name)
+        stored_map = {
+            item["id"]: item
+            for item in lead_store.list_leads(
+                source_file=path.name,
+                sender_name=str(cfg.get("sender_name") or "GenPixel Team"),
+            )["leads"]
+        }
+        file_label = path.name
+
     enriched: list[dict] = []
-    counts = {"total": 0, "eligible": 0, "excluded": 0, "already_sent": 0, "needs_review": 0}
+    counts = {
+        "total": 0,
+        "eligible": 0,
+        "excluded": 0,
+        "already_sent": 0,
+        "needs_review": 0,
+        "has_whatsapp": 0,
+        "no_email": 0,
+    }
     seen_emails: set[str] = set()
 
     for idx, row in enumerate(rows):
@@ -134,23 +208,71 @@ def _get_leads(filename: str) -> dict:
             elif reason == "needs_review":
                 counts["needs_review"] += 1
 
+        lid = lead_store.compute_lead_id(row)
+        stored = stored_map.get(lid) or {}
+        wa_info = whatsapp_composer.resolve_whatsapp_contact(
+            stored.get("phone_e164") or row.get("Phone") or row.get("phone") or ""
+        )
+        wa_num = stored.get("whatsapp_number") or wa_info["whatsapp_number"]
+        wa_status = stored.get("whatsapp_status") or wa_info["whatsapp_status"]
+        if wa_num:
+            counts["has_whatsapp"] += 1
+        if not (stored.get("primary_email") or em_norm):
+            counts["no_email"] += 1
+
+        scored = scoring_v2.score_lead_v2(row)
+        q_score = stored.get("quality_score") if stored.get("quality_score") is not None else scored["quality_score"]
+        wa_draft = stored.get("whatsapp_draft") or (
+            whatsapp_composer.build_whatsapp_message(
+                {
+                    "business": row.get("Business") or row.get("name") or "",
+                    "category": row.get("Category") or row.get("category") or "",
+                    "city": row.get("City") or row.get("city") or "",
+                    "website": row.get("Website") or row.get("website") or "",
+                    "why": row.get("Why a lead") or row.get("why") or "",
+                    "recommended_services": stored.get("recommended_services") or scored["recommended_services"],
+                },
+                sender_name=str(cfg.get("sender_name") or "GenPixel Team"),
+            )
+            if wa_num
+            else ""
+        )
+        wa_url = stored.get("whatsapp_url") or (
+            whatsapp_composer.build_whatsapp_url(wa_num, wa_draft) if wa_num else ""
+        )
+
         enriched.append(
             {
                 "index": idx,
+                "lead_id": lid,
                 "business": row.get("Business") or row.get("name") or "",
                 "short_name": composed.short_name,
                 "category": row.get("Category") or row.get("category") or "",
                 "industry": composed.industry,
                 "city": row.get("City") or row.get("city") or "",
-                "tier": row.get("Tier") or row.get("tier") or "",
-                "score": row.get("Score") or row.get("score") or "",
+                "tier": stored.get("tier") or row.get("Tier") or row.get("tier") or scored["tier"],
+                "score": q_score,
+                "quality_score": q_score,
+                "score_breakdown": stored.get("score_breakdown") or scored["breakdown"],
+                "recommended_services": stored.get("recommended_services") or scored["recommended_services"],
+                "outreach_priority": stored.get("outreach_priority") or "ENRICH_QUEUE",
+                "outreach_status": stored.get("outreach_status") or "new",
+                "contact_status": stored.get("contact_status") or ("EMAIL_UNVERIFIED" if em_norm else "EMAIL_NOT_FOUND"),
                 "phone": row.get("Phone") or row.get("phone") or "",
+                "phone_e164": stored.get("phone_e164") or wa_info["phone_e164"],
+                "phone_type": stored.get("phone_type") or wa_info["phone_type"],
+                "whatsapp_number": wa_num,
+                "whatsapp_status": wa_status,
+                "whatsapp_draft": wa_draft,
+                "whatsapp_url": wa_url,
                 "website": row.get("Website") or row.get("website") or "",
                 "why": row.get("Why a lead") or row.get("why") or "",
                 "pitch": row.get("Pitch") or row.get("opener") or "",
-                "email": row.get("Email") or row.get("email") or "",
-                "email_status": row.get("email_status") or "",
+                "email": stored.get("primary_email") or row.get("Email") or row.get("email") or "",
+                "email_status": stored.get("primary_email_status") or row.get("email_status") or "",
+                "emails": stored.get("emails") or [],
                 "owner_name": row.get("owner_name") or "",
+                "source": row.get("Source") or row.get("source") or "",
                 "eligible": ok,
                 "excluded_reason": reason,
                 "needs_review": composed.needs_review,
@@ -164,7 +286,7 @@ def _get_leads(filename: str) -> dict:
             }
         )
 
-    return {"file": path.name, "counts": counts, "leads": enriched}
+    return {"file": file_label, "counts": counts, "leads": enriched}
 
 
 class LeadgenHandler(BaseHTTPRequestHandler):
@@ -234,12 +356,7 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/sent-log":
-                rows: list[dict] = []
-                if mailer.SENT_LOG_PATH.exists():
-                    with mailer.SENT_LOG_PATH.open("r", encoding="utf-8", newline="") as f:
-                        rows = list(csv.DictReader(f))
-                rows.reverse()
-                _json_response(self, 200, {"rows": rows})
+                _json_response(self, 200, {"rows": lead_store.list_sent_log()})
                 return
 
             if parsed.path == "/api/settings":
@@ -276,11 +393,121 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 _json_response(self, 200, snap)
                 return
 
+            if parsed.path == "/api/crm/leads":
+                qs = parse_qs(parsed.query)
+                cfg = settings_store.load_settings()
+                data = lead_store.list_leads(
+                    contact_filter=(qs.get("contact_filter") or ["all"])[0],
+                    min_score=int((qs.get("min_score") or ["0"])[0] or 0),
+                    category=(qs.get("category") or [""])[0],
+                    city=(qs.get("city") or [""])[0],
+                    outreach_status=(qs.get("outreach_status") or [""])[0],
+                    priority=(qs.get("priority") or [""])[0],
+                    source_file=(qs.get("file") or [""])[0],
+                    search=(qs.get("search") or [""])[0],
+                    sender_name=str(cfg.get("sender_name") or "GenPixel Team"),
+                )
+                _json_response(self, 200, data)
+                return
+
+            if parsed.path == "/api/crm/lead":
+                qs = parse_qs(parsed.query)
+                lead_id = (qs.get("id") or [""])[0]
+                if not lead_id:
+                    _json_response(self, 400, {"error": "Missing ?id= parameter"})
+                    return
+                cfg = settings_store.load_settings()
+                detail = lead_store.get_lead_detail(
+                    lead_id, sender_name=str(cfg.get("sender_name") or "GenPixel Team")
+                )
+                if not detail:
+                    _json_response(self, 404, {"error": "Lead not found"})
+                    return
+                _json_response(self, 200, {"lead": detail})
+                return
+
+            if parsed.path == "/api/crm/analytics":
+                _json_response(self, 200, lead_store.get_analytics())
+                return
+
+            if parsed.path in ("/api/leads/export.xlsx", "/api/leads/export.csv"):
+                import io
+
+                leads = lead_store.list_leads()["leads"]
+                headers = [
+                    "Business",
+                    "Category",
+                    "City",
+                    "Score",
+                    "Tier",
+                    "Email",
+                    "Email Status",
+                    "WhatsApp",
+                    "Phone",
+                    "Website",
+                    "Outreach Status",
+                    "Recommended Services",
+                    "Why",
+                    "Source",
+                ]
+                rows_out = [
+                    [
+                        l.get("name") or "",
+                        l.get("category") or "",
+                        l.get("city") or "",
+                        l.get("quality_score") or 0,
+                        l.get("tier") or "",
+                        l.get("primary_email") or "",
+                        l.get("primary_email_status") or "",
+                        f"+{l['whatsapp_number']}" if l.get("whatsapp_number") else "",
+                        l.get("phone_e164") or l.get("phone_raw") or "",
+                        l.get("website") or "",
+                        l.get("outreach_status") or "new",
+                        ", ".join(l.get("recommended_services") or []),
+                        l.get("why") or "",
+                        l.get("source") or "",
+                    ]
+                    for l in leads
+                ]
+                if parsed.path.endswith(".csv"):
+                    sbuf = io.StringIO()
+                    writer = csv.writer(sbuf)
+                    writer.writerow(headers)
+                    writer.writerows(rows_out)
+                    payload = sbuf.getvalue().encode("utf-8-sig")
+                    ctype = "text/csv; charset=utf-8"
+                    fname = "genpixel_leads.csv"
+                else:
+                    import openpyxl
+
+                    wb = openpyxl.Workbook()
+                    ws = wb.active
+                    ws.title = "GenPixel Leads"
+                    ws.append(headers)
+                    for r in rows_out:
+                        ws.append(r)
+                    buf = io.BytesIO()
+                    wb.save(buf)
+                    payload = buf.getvalue()
+                    ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    fname = "genpixel_leads.xlsx"
+
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
             _json_response(self, 404, {"error": f"Unknown endpoint: {parsed.path}"})
         except FileNotFoundError as exc:
+            logger.warning("GET %s -> 404: %s", parsed.path, exc)
             _json_response(self, 404, {"error": str(exc)})
         except Exception as exc:
-            _json_response(self, 500, {"error": f"{type(exc).__name__}: {exc}"})
+            tb = traceback.format_exc()
+            logger.error("GET %s -> 500: %s\n%s", parsed.path, exc, tb)
+            _json_response(self, 500, {"error": f"{type(exc).__name__}: {exc}", "detail": tb.splitlines()[-1] if tb else ""})
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
@@ -705,6 +932,7 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                     exclude_seen=bool(body.get("exclude_seen", True)),
                     email_only=bool(body.get("email_only", True)),
                     dry_run=False,
+                    keep_export_files=False,
                 )
                 if body.get("async"):
                     with _GENERATE_LOCK:
@@ -717,38 +945,144 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                                     "started": False,
                                     "running": True,
                                     "progress": _GENERATE_STATE["progress"],
+                                    "percent": _GENERATE_STATE["percent"],
+                                    "stage": _GENERATE_STATE["stage"],
                                 },
                             )
                             return
-                        _GENERATE_STATE["running"] = True
-                        _GENERATE_STATE["progress"] = "Starting lead generation..."
-                        _GENERATE_STATE["result"] = None
+                        _GENERATE_STATE.update(
+                            {
+                                "running": True,
+                                "progress": "Starting lead generation...",
+                                "percent": 2,
+                                "stage": "Starting lead generation...",
+                                "detail": "",
+                                "result": None,
+                                "error": "",
+                            }
+                        )
 
                     def _run_bg() -> None:
-                        def _on_progress(msg: str) -> None:
+                        def _on_progress(p: object) -> None:
                             with _GENERATE_LOCK:
-                                _GENERATE_STATE["progress"] = msg
+                                if isinstance(p, dict):
+                                    _GENERATE_STATE["percent"] = int(p.get("percent", _GENERATE_STATE["percent"]))
+                                    _GENERATE_STATE["stage"] = str(p.get("stage", ""))
+                                    _GENERATE_STATE["detail"] = str(p.get("detail", ""))
+                                    _GENERATE_STATE["progress"] = _GENERATE_STATE["stage"]
+                                else:
+                                    _GENERATE_STATE["progress"] = str(p)
+                                    _GENERATE_STATE["stage"] = str(p)
 
                         try:
                             res = daily_leads.run_daily(**run_kwargs, progress_cb=_on_progress)
                         except Exception as exc:
+                            tb = traceback.format_exc()
+                            logger.error("Async /api/generate failed: %s\n%s", exc, tb)
                             res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                         with _GENERATE_LOCK:
                             _GENERATE_STATE["running"] = False
                             _GENERATE_STATE["progress"] = ""
+                            _GENERATE_STATE["percent"] = 100 if res.get("ok") else _GENERATE_STATE["percent"]
                             _GENERATE_STATE["result"] = res
+                            _GENERATE_STATE["error"] = "" if res.get("ok") else (
+                                res.get("error")
+                                or f"Lead generation failed (returncode={res.get('returncode')}, leads={res.get('lead_count', 0)})"
+                            )
 
                     threading.Thread(target=_run_bg, daemon=True).start()
                     _json_response(self, 200, {"ok": True, "started": True, "running": True})
                     return
 
                 res = daily_leads.run_daily(**run_kwargs)
+                if not res.get("ok"):
+                    err_msg = res.get("error") or f"Lead generation failed (returncode={res.get('returncode')}, leads={res.get('lead_count', 0)})"
+                    logger.error("POST /api/generate failed: %s", err_msg)
+                    res["error"] = err_msg
                 _json_response(self, 200 if res.get("ok") else 500, res)
+                return
+
+            if parsed.path == "/api/crm/enrich":
+                lead_ids = body.get("lead_ids") or ([body["lead_id"]] if body.get("lead_id") else [])
+                if not lead_ids:
+                    _json_response(self, 400, {"error": "Missing lead_id or lead_ids"})
+                    return
+                results = []
+                for lid in lead_ids[:20]:
+                    detail = lead_store.get_lead_detail(str(lid))
+                    if not detail:
+                        continue
+                    enr = contact_enricher.enrich_lead_contacts(detail)
+                    updated = lead_store.apply_enrichment_result(str(lid), enr)
+                    results.append(updated)
+                _json_response(self, 200, {"ok": True, "enriched": results})
+                return
+
+            if parsed.path == "/api/crm/status":
+                lead_id = str(body.get("lead_id") or "")
+                status = str(body.get("status") or "")
+                channel = str(body.get("channel") or "manual")
+                notes = str(body.get("notes") or "")
+                if not lead_id or not status:
+                    _json_response(self, 400, {"error": "Missing lead_id or status"})
+                    return
+                updated = lead_store.update_outreach_status(
+                    lead_id, status, channel=channel, notes=notes
+                )
+                _json_response(self, 200, {"ok": True, "lead": updated})
+                return
+
+            if parsed.path == "/api/exports/delete":
+                EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+                deleted: list[str] = []
+                if body.get("all"):
+                    for p in list(EXPORTS_DIR.iterdir()):
+                        if p.is_file():
+                            p.unlink()
+                            deleted.append(p.name)
+                    lead_store.clear_all_leads()
+                else:
+                    filename = str(body.get("file") or "").strip()
+                    if not filename:
+                        _json_response(self, 400, {"error": "Missing file or all=true"})
+                        return
+                    target = _safe_export_path(filename)
+                    stem = target.stem
+                    siblings = [
+                        target,
+                        target.with_name(f"{stem}_crm.csv"),
+                        target.with_name(f"{stem}.json"),
+                        target.with_name(f"{stem}.jsonl"),
+                        target.with_name(f"{stem}.vcf"),
+                        target.with_name(f"{stem}.leads.md"),
+                        target.with_name(f"{stem}_A.csv"),
+                        target.with_name(f"{stem}_B.csv"),
+                        target.with_name(f"{stem}_C.csv"),
+                    ]
+                    for p in siblings:
+                        if p.exists() and p.is_file():
+                            p.unlink()
+                            deleted.append(p.name)
+                    lead_store.delete_leads_by_source_file(target.name)
+                _json_response(self, 200, {"ok": True, "deleted": deleted})
+                return
+
+            if parsed.path == "/api/sent-log/delete":
+                if body.get("all"):
+                    removed = lead_store.delete_sent_log(delete_all=True)
+                else:
+                    removed = lead_store.delete_sent_log(
+                        timestamp=str(body.get("timestamp") or ""),
+                        email=str(body.get("email") or ""),
+                    )
+                _json_response(self, 200, {"ok": True, "removed": removed})
                 return
 
             _json_response(self, 404, {"error": f"Unknown endpoint: {parsed.path}"})
         except Exception as exc:
-            _json_response(self, 500, {"error": f"{type(exc).__name__}: {exc}"})
+            tb = traceback.format_exc()
+            logger.error("POST %s -> 500: %s\n%s", parsed.path, exc, tb)
+            _json_response(self, 500, {"error": f"{type(exc).__name__}: {exc}", "detail": tb.splitlines()[-1] if tb else ""})
 
 
 def _scheduler_loop(stop_event: threading.Event) -> None:
@@ -850,6 +1184,10 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+
+    migrated = lead_store.migrate_legacy_files()
+    if any(migrated.values()):
+        logger.info("Migrated legacy files into leadgen.db: %s", migrated)
 
     reconcile_counts = scheduler.reconcile_on_startup()
     if reconcile_counts["overdue"] or reconcile_counts["interrupted"]:

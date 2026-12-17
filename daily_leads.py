@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import subprocess
 import sys
@@ -31,6 +32,10 @@ def load_rotation_config(path: Path = ROTATION_CFG_PATH) -> dict:
 
 
 def load_rotation_state(path: Path = ROTATION_STATE_PATH) -> dict:
+    if Path(path).resolve() == ROTATION_STATE_PATH.resolve():
+        import lead_store
+
+        return lead_store.load_rotation_state_db()
     if not path.exists():
         return {"slots": {}, "history": []}
     try:
@@ -45,6 +50,11 @@ def load_rotation_state(path: Path = ROTATION_STATE_PATH) -> dict:
 
 
 def save_rotation_state(state: dict, path: Path = ROTATION_STATE_PATH) -> None:
+    if Path(path).resolve() == ROTATION_STATE_PATH.resolve():
+        import lead_store
+
+        lead_store.save_rotation_state_db(state)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
@@ -194,6 +204,30 @@ def filter_export_email_only(stem: Path) -> int:
     return len(keep_indices)
 
 
+def _parse_progress_line(line: str) -> tuple[int, str] | None:
+    s = line.strip()
+    if s.startswith("Market:"):
+        return 8, "Resolving market"
+    if "streaming bbox" in s or s.startswith("OSM:") or s.startswith("Overture:"):
+        return 20, "Collecting businesses"
+    if s.startswith("Collected "):
+        return 32, "Deduplicating leads"
+    if s.startswith("Enriching "):
+        return 40, "Enriching websites & contacts"
+    m = re.match(r"^enriched\s+(\d+)\s*/\s*(\d+)", s)
+    if m:
+        done, total = int(m.group(1)), max(1, int(m.group(2)))
+        pct = 40 + int((done / total) * 35)
+        return min(75, pct), f"Enriching ({done}/{total})"
+    if s.startswith("Verifying "):
+        return 80, "Verifying emails (MX)"
+    if s.startswith("Scored "):
+        return 90, "Scoring & qualifying leads"
+    if s.startswith("-> ") and s.endswith(".xlsx"):
+        return 96, "Writing Excel & CRM exports"
+    return None
+
+
 def run_daily(
     *,
     category_override: str = "",
@@ -208,6 +242,7 @@ def run_daily(
     max_attempts: int = 4,
     dry_run: bool = False,
     progress_cb=None,
+    keep_export_files: bool = True,
 ) -> dict:
     cfg = load_rotation_config()
     state = load_rotation_state()
@@ -290,29 +325,64 @@ def run_daily(
         )
         msg = f"[Attempt {attempt}/{attempts_limit}] {category} | {city} | source={source} | vertical={vertical}"
         print(msg)
+        env = dict(os.environ)
+        env.setdefault("LEADGEN_EMAIL_CONTACT_CRAWL", "1")
         if progress_cb:
-            progress_cb(msg)
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if proc.stdout:
-            print(proc.stdout)
-        if proc.stderr:
-            print(proc.stderr, file=sys.stderr)
+            progress_cb(
+                {
+                    "percent": 5,
+                    "stage": f"Attempt {attempt}/{attempts_limit}: {category} ({source})",
+                    "detail": f"{city} • {vertical}",
+                }
+            )
+            env["PYTHONUNBUFFERED"] = "1"
+            proc_p = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+            out_lines: list[str] = []
+            assert proc_p.stdout is not None
+            for line in proc_p.stdout:
+                out_lines.append(line)
+                print(line, end="")
+                parsed_p = _parse_progress_line(line)
+                if parsed_p:
+                    pct, stage = parsed_p
+                    progress_cb({"percent": pct, "stage": stage, "detail": line.strip()})
+            proc_p.wait()
+            stdout_text = "".join(out_lines)
+            stderr_text = ""
+            returncode = proc_p.returncode
+        else:
+            proc_r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+            if proc_r.stdout:
+                print(proc_r.stdout)
+            if proc_r.stderr:
+                print(proc_r.stderr, file=sys.stderr)
+            stdout_text = proc_r.stdout or ""
+            stderr_text = proc_r.stderr or ""
+            returncode = proc_r.returncode
 
         xlsx_path = stem.with_suffix(".xlsx")
         json_path = stem.with_suffix(".json")
-        raw_count = _parse_lead_count(proc.stdout or "", json_path) if proc.returncode == 0 else 0
+        raw_count = _parse_lead_count(stdout_text, json_path) if returncode == 0 else 0
         lead_count = raw_count
-        if proc.returncode == 0 and raw_count > 0 and email_only:
+        if returncode == 0 and raw_count > 0 and email_only:
             lead_count = filter_export_email_only(stem)
 
-        if proc.returncode == 0 and lead_count >= min_leads:
+        if returncode == 0 and lead_count >= min_leads:
             err_msg = ""
-        elif proc.returncode == 0 and email_only and raw_count > 0 and lead_count == 0:
+        elif returncode == 0 and email_only and raw_count > 0 and lead_count == 0:
             err_msg = f"0 of {raw_count} collected lead(s) had an email address."
         else:
-            err_msg = _extract_failure_reason(proc.stdout or "", proc.stderr or "", proc.returncode)
+            err_msg = _extract_failure_reason(stdout_text, stderr_text, returncode)
 
-        if lead_count == 0 or proc.returncode != 0:
+        if lead_count == 0 or returncode != 0:
             _cleanup_empty_export(stem)
 
         last_result = {
@@ -323,11 +393,25 @@ def run_daily(
             "vertical": vertical,
             "lead_count": lead_count,
             "xlsx": str(xlsx_path) if xlsx_path.exists() and lead_count > 0 else "",
-            "returncode": proc.returncode,
+            "returncode": returncode,
             "error": err_msg,
         }
 
-        if proc.returncode == 0 and lead_count >= min_leads:
+        if returncode == 0 and lead_count >= min_leads:
+            if xlsx_path.exists():
+                try:
+                    import lead_store
+                    import mailer
+
+                    lead_store.upsert_leads_from_rows(
+                        mailer.load_leads(xlsx_path),
+                        source_file=xlsx_path.name,
+                    )
+                except Exception as exc:
+                    print(f"[DB SYNC WARN] {exc}", file=sys.stderr)
+            if not keep_export_files:
+                _cleanup_empty_export(stem)
+                last_result["xlsx"] = ""
             state["slots"][category] = slot
             state["history"] = (state.get("history") or [])[-49:] + [last_result]
             save_rotation_state(state)

@@ -50,8 +50,16 @@ def _map_ledger_reason(reason: str) -> str:
     return "blocked"
 
 
+def _is_default_suppression(path: Path | None) -> bool:
+    return path is None or Path(path).resolve() == DO_NOT_EMAIL_PATH.resolve()
+
+
 def load_suppressed(path: Path = DO_NOT_EMAIL_PATH) -> dict[str, dict[str, str]]:
     """Return mapping of lowercased exact email -> suppression record."""
+    if _is_default_suppression(path):
+        import lead_store
+
+        return lead_store.load_suppressed_db()
     if not path.exists():
         return {}
     out: dict[str, dict[str, str]] = {}
@@ -107,17 +115,22 @@ def add_suppressed(
     clean_reason = reason.strip() or "opt_out"
     clean_source = source.strip() or "manual"
     added = False
-    with _SUPPRESSION_LOCK:
-        existing = load_suppressed(path)
-        if em not in existing:
-            existing[em] = {
-                "email": em,
-                "reason": clean_reason,
-                "source": clean_source,
-                "added_at": datetime.now(timezone.utc).isoformat(),
-            }
-            _write_all_unlocked(existing, path)
-            added = True
+    if _is_default_suppression(path):
+        import lead_store
+
+        added = lead_store.add_suppression_db(em, reason=clean_reason, source=clean_source)
+    else:
+        with _SUPPRESSION_LOCK:
+            existing = load_suppressed(path)
+            if em not in existing:
+                existing[em] = {
+                    "email": em,
+                    "reason": clean_reason,
+                    "source": clean_source,
+                    "added_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _write_all_unlocked(existing, path)
+                added = True
 
     lp = _resolve_ledger_path(path, ledger_path)
     if lp is not None:
@@ -152,12 +165,17 @@ def remove_suppressed(
         return False
 
     removed_csv = False
-    with _SUPPRESSION_LOCK:
-        existing = load_suppressed(path)
-        if em in existing:
-            del existing[em]
-            _write_all_unlocked(existing, path)
-            removed_csv = True
+    if _is_default_suppression(path):
+        import lead_store
+
+        removed_csv = lead_store.remove_suppression_db(em)
+    else:
+        with _SUPPRESSION_LOCK:
+            existing = load_suppressed(path)
+            if em in existing:
+                del existing[em]
+                _write_all_unlocked(existing, path)
+                removed_csv = True
 
     removed_ledger = False
     lp = _resolve_ledger_path(path, ledger_path)
@@ -185,6 +203,10 @@ def remove_suppressed(
 
 def list_suppressed(path: Path = DO_NOT_EMAIL_PATH) -> list[dict[str, str]]:
     """Return suppression records sorted newest first."""
+    if _is_default_suppression(path):
+        import lead_store
+
+        return lead_store.list_suppressed_db()
     records = list(load_suppressed(path).values())
     records.sort(key=lambda r: r.get("added_at", ""), reverse=True)
     return records

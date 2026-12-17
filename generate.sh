@@ -65,7 +65,9 @@ CMD=(
   --market "$MARKET"
   --out "$OUT_STEM_WIN"
   --format json
+  --deep-contacts
 )
+export LEADGEN_EMAIL_CONTACT_CRAWL="${LEADGEN_EMAIL_CONTACT_CRAWL:-1}"
 
 if [[ -n "$LIMIT" ]]; then
   CMD+=(--limit "$LIMIT")

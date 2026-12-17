@@ -223,7 +223,15 @@ def next_valid_send_time(
     return base_utc
 
 
+def _is_default_queue(path: Path | None) -> bool:
+    return path is None or Path(path).resolve() == QUEUE_PATH.resolve()
+
+
 def load_queue(path: Path = QUEUE_PATH) -> list[dict[str, Any]]:
+    if _is_default_queue(path):
+        import lead_store
+
+        return lead_store.load_queue_db()
     if not path.exists():
         return []
     try:
@@ -234,6 +242,11 @@ def load_queue(path: Path = QUEUE_PATH) -> list[dict[str, Any]]:
 
 
 def save_queue(items: list[dict[str, Any]], path: Path = QUEUE_PATH) -> None:
+    if _is_default_queue(path):
+        import lead_store
+
+        lead_store.save_queue_db(items)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -472,10 +485,18 @@ def count_sent_today(
             except ValueError:
                 continue
 
-    if sent_log_path is not None and sent_log_path.exists():
+    if sent_log_path is not None:
+        import mailer
+        if Path(sent_log_path).resolve() == mailer.SENT_LOG_PATH.resolve():
+            import lead_store
+            sent_rows = lead_store.list_sent_log()
+        elif sent_log_path.exists():
+            with sent_log_path.open("r", encoding="utf-8", newline="") as f:
+                sent_rows = list(csv.DictReader(f))
+        else:
+            sent_rows = []
         matched_indices: set[int] = set()
-        with sent_log_path.open("r", encoding="utf-8", newline="") as f:
-            for row in csv.DictReader(f):
+        for row in sent_rows:
                 status = (row.get("status") or "").strip().lower()
                 if status not in {"sent", "ok", "success"}:
                     continue
