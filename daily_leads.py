@@ -23,7 +23,6 @@ DATA_DIR = ROOT_DIR / "data"
 EXPORTS_DIR = DATA_DIR / "exports"
 ROTATION_CFG_PATH = ROOT_DIR / "rotation.json"
 ROTATION_STATE_PATH = DATA_DIR / "rotation_state.json"
-LEADGEN_EXE = ROOT_DIR / ".venv" / "Scripts" / "leadgen.exe"
 
 
 def load_rotation_config(path: Path = ROTATION_CFG_PATH) -> dict:
@@ -155,7 +154,9 @@ def run_daily(
         stem = EXPORTS_DIR / f"{city_slug}_{cat_slug}_{vertical}_{source}_{stamp}"
 
         cmd = [
-            str(LEADGEN_EXE),
+            sys.executable,
+            "-m",
+            "leadgen",
             "--vertical",
             vertical,
             "--market",

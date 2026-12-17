@@ -2,7 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LEADGEN_EXE="$ROOT/.venv/Scripts/leadgen.exe"
+if [ -x "$ROOT/.venv/bin/python" ]; then
+  PYTHON_EXE="$ROOT/.venv/bin/python"
+elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+  PYTHON_EXE="$ROOT/.venv/Scripts/python.exe"
+else
+  PYTHON_EXE="$(command -v python3 || command -v python)"
+fi
 EXPORTS_DIR="$ROOT/data/exports"
 
 MARKET="Vadodara, Gujarat, India"
@@ -53,7 +59,8 @@ else
 fi
 
 CMD=(
-  "$LEADGEN_EXE"
+  "$PYTHON_EXE"
+  -m leadgen
   --vertical "$VERTICAL"
   --market "$MARKET"
   --out "$OUT_STEM_WIN"
