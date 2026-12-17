@@ -26,5 +26,6 @@ ui/dist/
 
 # Logs & OS junk
 *.log
+*.bak
 .DS_Store
 Thumbs.db

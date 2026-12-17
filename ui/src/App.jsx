@@ -2,9 +2,20 @@ import React, { useEffect, useMemo, useState } from "react";
 
 async function apiJson(url, options) {
   const res = await fetch(url, options);
-  const data = await res.json();
+  const raw = await res.text();
+  let data = null;
+  if (raw && raw.trim()) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new Error(`HTTP ${res.status}: ${raw.slice(0, 200)}`);
+    }
+  }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw new Error((data && data.error) || `HTTP ${res.status}`);
+  }
+  if (!data) {
+    throw new Error(`Empty response from server (HTTP ${res.status})`);
   }
   return data;
 }
@@ -40,7 +51,7 @@ export default function App() {
   const [renderedPreview, setRenderedPreview] = useState({ html: "", plain: "", warnings: [], leadIndex: null });
   const [draftsByIndex, setDraftsByIndex] = useState({});
 
-  const [delaySec, setDelaySec] = useState(15);
+  const [delaySec, setDelaySec] = useState(60);
   const [testTo, setTestTo] = useState("");
   const [newSuppressEmail, setNewSuppressEmail] = useState("");
   const [newSuppressReason, setNewSuppressReason] = useState("manual");
@@ -357,9 +368,13 @@ export default function App() {
       setNotice({ type: "error", text: "No approved leads selected. Approve emails first." });
       return;
     }
+    const warnBurst =
+      approvedList.length > 5
+        ? `\n\nNote: Sending ${approvedList.length} emails immediately can trigger Gmail's bulk spam block (5.7.1). "Schedule Approved" spaces sends across business hours.`
+        : "";
     if (
       settings?.live_sending_enabled &&
-      !window.confirm(`Send ${approvedList.length} approved email(s) right now via Gmail?`)
+      !window.confirm(`Send ${approvedList.length} approved email(s) right now via Gmail?${warnBurst}`)
     ) {
       return;
     }
@@ -390,11 +405,12 @@ export default function App() {
       });
       const okCount = (res.results || []).filter((r) => r.status !== "failed").length;
       const failCount = (res.results || []).length - okCount;
+      const firstErr = (res.results || []).find((r) => r.status === "failed" && r.error)?.error || "";
       setNotice({
         type: failCount > 0 ? "error" : "success",
         text: res.dry_run
           ? `Dry-run simulated ${okCount} email(s) (enable Live Sending in Settings to send real emails).`
-          : `Sent ${okCount} email(s), failed ${failCount}.`,
+          : `Sent ${okCount} email(s), failed ${failCount}.${firstErr ? ` (${firstErr})` : ""}`,
       });
       await refreshAll(selectedFile);
     } catch (err) {
@@ -533,13 +549,14 @@ export default function App() {
   async function generateDailyBatch() {
     const resolvedCategory = genCategory === "__custom__" ? genCustomCategory.trim() : genCategory;
     const resolvedCity = genCity === "__custom__" ? genCustomCity.trim() : genCity;
-    setBusy("Generating leads (OSM ~45s, Overture ~2-6 min)...");
+    setBusy("Starting lead generation...");
     setNotice(null);
     try {
-      const res = await apiJson("/api/generate", {
+      const startRes = await apiJson("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          async: true,
           category: resolvedCategory,
           city: resolvedCity,
           vertical: genVertical,
@@ -549,6 +566,23 @@ export default function App() {
           exclude_seen: genExcludeSeen,
         }),
       });
+      let res = startRes;
+      if (startRes.running || startRes.started) {
+        while (true) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const st = await apiJson("/api/generate/status");
+          if (st.progress) {
+            setBusy(`Generating leads: ${st.progress}`);
+          }
+          if (!st.running) {
+            res = st.result || {};
+            if (!res.ok) {
+              throw new Error(res.error || "Lead generation returned 0 leads with email.");
+            }
+            break;
+          }
+        }
+      }
       const fileName = res.xlsx ? res.xlsx.split(/[\\/]/).pop() : "";
       setNotice({
         type: "success",

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import socket
 import sys
 import threading
 import time
@@ -30,6 +31,19 @@ import signature  # noqa: E402
 import suppression  # noqa: E402
 
 EXPORTS_DIR = ROOT_DIR / "data" / "exports"
+
+_GENERATE_LOCK = threading.Lock()
+_GENERATE_STATE: dict = {"running": False, "progress": "", "result": None}
+
+
+class LeadgenHTTPServer(ThreadingHTTPServer):
+    # Prevent Windows SO_REUSEADDR from letting two server.py instances bind 8787 simultaneously.
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: object) -> None:
@@ -86,10 +100,14 @@ def _get_leads(filename: str) -> dict:
     extra_brands = mailer.load_exclude_brands()
 
     enriched: list[dict] = []
-    counts = {"total": len(rows), "eligible": 0, "excluded": 0, "already_sent": 0, "needs_review": 0}
+    counts = {"total": 0, "eligible": 0, "excluded": 0, "already_sent": 0, "needs_review": 0}
     seen_emails: set[str] = set()
 
     for idx, row in enumerate(rows):
+        em_addr = str(row.get("Email") or row.get("email") or "").strip()
+        if not em_addr or "@" not in em_addr:
+            continue
+        counts["total"] += 1
         ok, reason = mailer.evaluate_lead(
             row,
             allowed_tiers={"A", "B"},
@@ -250,6 +268,12 @@ class LeadgenHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/suppression":
                 _json_response(self, 200, {"items": suppression.list_suppressed()})
+                return
+
+            if parsed.path == "/api/generate/status":
+                with _GENERATE_LOCK:
+                    snap = dict(_GENERATE_STATE)
+                _json_response(self, 200, snap)
                 return
 
             _json_response(self, 404, {"error": f"Unknown endpoint: {parsed.path}"})
@@ -671,7 +695,7 @@ class LeadgenHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/generate":
                 raw_limit = body.get("limit")
                 raw_enrich = body.get("enrich_cap")
-                res = daily_leads.run_daily(
+                run_kwargs = dict(
                     category_override=body.get("category") or "",
                     city_override=body.get("city") or "",
                     source_override=body.get("source") or "",
@@ -679,8 +703,46 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                     limit_override=int(raw_limit) if raw_limit not in (None, "") else None,
                     enrich_cap_override=int(raw_enrich) if raw_enrich not in (None, "") else None,
                     exclude_seen=bool(body.get("exclude_seen", True)),
+                    email_only=bool(body.get("email_only", True)),
                     dry_run=False,
                 )
+                if body.get("async"):
+                    with _GENERATE_LOCK:
+                        if _GENERATE_STATE["running"]:
+                            _json_response(
+                                self,
+                                200,
+                                {
+                                    "ok": True,
+                                    "started": False,
+                                    "running": True,
+                                    "progress": _GENERATE_STATE["progress"],
+                                },
+                            )
+                            return
+                        _GENERATE_STATE["running"] = True
+                        _GENERATE_STATE["progress"] = "Starting lead generation..."
+                        _GENERATE_STATE["result"] = None
+
+                    def _run_bg() -> None:
+                        def _on_progress(msg: str) -> None:
+                            with _GENERATE_LOCK:
+                                _GENERATE_STATE["progress"] = msg
+
+                        try:
+                            res = daily_leads.run_daily(**run_kwargs, progress_cb=_on_progress)
+                        except Exception as exc:
+                            res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                        with _GENERATE_LOCK:
+                            _GENERATE_STATE["running"] = False
+                            _GENERATE_STATE["progress"] = ""
+                            _GENERATE_STATE["result"] = res
+
+                    threading.Thread(target=_run_bg, daemon=True).start()
+                    _json_response(self, 200, {"ok": True, "started": True, "running": True})
+                    return
+
+                res = daily_leads.run_daily(**run_kwargs)
                 _json_response(self, 200 if res.get("ok") else 500, res)
                 return
 
@@ -780,7 +842,14 @@ def _scheduler_loop(stop_event: threading.Event) -> None:
 
 def main() -> None:
     host, port = "127.0.0.1", 8787
-    server = ThreadingHTTPServer((host, port), LeadgenHandler)
+    try:
+        server = LeadgenHTTPServer((host, port), LeadgenHandler)
+    except OSError as exc:
+        print(
+            f"Cannot bind http://{host}:{port} ({exc}); another server instance may already be running.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     reconcile_counts = scheduler.reconcile_on_startup()
     if reconcile_counts["overdue"] or reconcile_counts["interrupted"]:

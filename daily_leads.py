@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import re
 import subprocess
@@ -97,6 +98,103 @@ def _parse_lead_count(stdout: str, json_path: Path) -> int:
     return 0
 
 
+def _cleanup_empty_export(stem: Path) -> None:
+    """Remove empty/0-lead export artifacts so data/exports stays clean."""
+    for target in (
+        stem.with_suffix(".xlsx"),
+        stem.with_suffix(".json"),
+        stem.with_name(f"{stem.name}_crm.csv"),
+    ):
+        try:
+            if target.exists():
+                target.unlink()
+        except OSError:
+            pass
+
+
+def _extract_failure_reason(stdout: str, stderr: str, returncode: int) -> str:
+    """Extract a concise human-readable failure reason from leadgen stdout/stderr."""
+    for text in (stderr, stdout):
+        for line in reversed((text or "").splitlines()):
+            clean = line.strip()
+            if any(tok in clean.lower() for tok in ("error", "failed", "exception", "traceback")):
+                return clean
+    if returncode != 0:
+        return f"leadgen exited with code {returncode}"
+    return "0 leads collected from source"
+
+
+def _has_valid_email(val: object) -> bool:
+    em = str(val or "").strip()
+    return bool(em and "@" in em)
+
+
+def filter_export_email_only(stem: Path) -> int:
+    """Keep ONLY leads with a non-empty email across _crm.csv, .xlsx, and .json.
+
+    Removes all export files if 0 leads have an email. Returns kept count.
+    """
+    csv_path = stem.with_name(f"{stem.name}_crm.csv")
+    xlsx_path = stem.with_suffix(".xlsx")
+    json_path = stem.with_suffix(".json")
+
+    keep_indices: list[int] | None = None
+    total_rows = 0
+
+    if csv_path.exists():
+        with csv_path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        total_rows = len(rows)
+        keep_indices = [i for i, r in enumerate(rows) if _has_valid_email(r.get("Email") or r.get("email"))]
+        if not keep_indices:
+            _cleanup_empty_export(stem)
+            return 0
+        if len(keep_indices) < total_rows and fieldnames:
+            with csv_path.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for i in keep_indices:
+                    writer.writerow(rows[i])
+
+    if json_path.exists():
+        try:
+            jdata = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            jdata = None
+        if isinstance(jdata, list):
+            if keep_indices is None:
+                total_rows = len(jdata)
+                keep_indices = [
+                    i for i, r in enumerate(jdata)
+                    if isinstance(r, dict) and _has_valid_email(r.get("email") or r.get("Email"))
+                ]
+            if not keep_indices:
+                _cleanup_empty_export(stem)
+                return 0
+            if len(jdata) == total_rows and len(keep_indices) < len(jdata):
+                filtered_json = [jdata[i] for i in keep_indices]
+                json_path.write_text(json.dumps(filtered_json, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if keep_indices is None:
+        return 0
+
+    if xlsx_path.exists() and len(keep_indices) < total_rows:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(xlsx_path)
+        ws = wb.active
+        keep_set = set(keep_indices)
+        drop_excel_rows = [i + 2 for i in range(total_rows) if i not in keep_set and (i + 2) <= ws.max_row]
+        for r_idx in sorted(drop_excel_rows, reverse=True):
+            ws.delete_rows(r_idx, 1)
+        wb.save(xlsx_path)
+        wb.close()
+
+    return len(keep_indices)
+
+
 def run_daily(
     *,
     category_override: str = "",
@@ -106,8 +204,11 @@ def run_daily(
     limit_override: int | None = None,
     enrich_cap_override: int | None = None,
     exclude_seen: bool = True,
+    email_only: bool = True,
+    deep_contacts: bool = True,
     max_attempts: int = 4,
     dry_run: bool = False,
+    progress_cb=None,
 ) -> dict:
     cfg = load_rotation_config()
     state = load_rotation_state()
@@ -119,7 +220,7 @@ def run_daily(
     enrich_cap = (
         enrich_cap_override if enrich_cap_override is not None else int(cfg.get("enrich_cap", 50))
     )
-    min_leads = int(cfg.get("min_leads_threshold", 5))
+    min_leads = 1 if email_only else min(int(cfg.get("min_leads_threshold", 5)), max(1, limit))
 
     slot = get_slot(state, category, cfg)
     has_manual_override = any([city_override.strip(), source_override.strip(), vertical_override.strip()])
@@ -160,23 +261,36 @@ def run_daily(
             vertical,
             "--market",
             city,
-            "--sources",
-            source,
-            "--limit",
-            str(limit),
-            "--enrich-cap",
-            str(enrich_cap),
-            "--out",
-            str(stem),
-            "--format",
-            "json",
-            "--json-summary",
         ]
         if category.lower() != "all":
-            cmd[5:5] = ["--category", category]
+            cmd.extend(["--category", category])
+        cmd.extend(
+            [
+                "--sources",
+                source,
+                "--limit",
+                str(limit),
+                "--enrich-cap",
+                str(enrich_cap),
+            ]
+        )
+        if deep_contacts and enrich_cap > 0:
+            cmd.append("--deep-contacts")
         if exclude_seen:
-            cmd.insert(-6, "--exclude-seen")
-        print(f"[Attempt {attempt}/{max_attempts}] {category} | {city} | source={source} | vertical={vertical}")
+            cmd.append("--exclude-seen")
+        cmd.extend(
+            [
+                "--out",
+                str(stem),
+                "--format",
+                "json",
+                "--json-summary",
+            ]
+        )
+        msg = f"[Attempt {attempt}/{attempts_limit}] {category} | {city} | source={source} | vertical={vertical}"
+        print(msg)
+        if progress_cb:
+            progress_cb(msg)
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.stdout:
             print(proc.stdout)
@@ -185,7 +299,20 @@ def run_daily(
 
         xlsx_path = stem.with_suffix(".xlsx")
         json_path = stem.with_suffix(".json")
-        lead_count = _parse_lead_count(proc.stdout or "", json_path) if proc.returncode == 0 else 0
+        raw_count = _parse_lead_count(proc.stdout or "", json_path) if proc.returncode == 0 else 0
+        lead_count = raw_count
+        if proc.returncode == 0 and raw_count > 0 and email_only:
+            lead_count = filter_export_email_only(stem)
+
+        if proc.returncode == 0 and lead_count >= min_leads:
+            err_msg = ""
+        elif proc.returncode == 0 and email_only and raw_count > 0 and lead_count == 0:
+            err_msg = f"0 of {raw_count} collected lead(s) had an email address."
+        else:
+            err_msg = _extract_failure_reason(proc.stdout or "", proc.stderr or "", proc.returncode)
+
+        if lead_count == 0 or proc.returncode != 0:
+            _cleanup_empty_export(stem)
 
         last_result = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -194,8 +321,9 @@ def run_daily(
             "source": source,
             "vertical": vertical,
             "lead_count": lead_count,
-            "xlsx": str(xlsx_path) if xlsx_path.exists() else "",
+            "xlsx": str(xlsx_path) if xlsx_path.exists() and lead_count > 0 else "",
             "returncode": proc.returncode,
+            "error": err_msg,
         }
 
         if proc.returncode == 0 and lead_count >= min_leads:
