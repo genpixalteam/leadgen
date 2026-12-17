@@ -217,6 +217,77 @@ def run_daily(
     return last_result
 
 
+def queue_generated_leads(
+    xlsx_path: Path,
+    *,
+    queue_path: Path | None = None,
+    settings: dict | None = None,
+    sent_emails: set[str] | None = None,
+) -> dict[str, int]:
+    """Evaluate, compose, and queue eligible leads as unapproved drafts for UI review."""
+    import email_composer
+    import mailer
+    import scheduler
+    import settings_store
+
+    cfg = settings if settings is not None else settings_store.load_settings()
+    known_sent = sent_emails if sent_emails is not None else mailer.load_sent_emails()
+    extra_brands = mailer.load_exclude_brands()
+    rows = mailer.load_leads(xlsx_path)
+    target_queue = queue_path if queue_path is not None else scheduler.QUEUE_PATH
+
+    summary = {"total": len(rows), "queued": 0, "skipped": 0, "errors": 0}
+    queued_idx = 0
+
+    for row in rows:
+        ok, _reason = mailer.evaluate_lead(
+            row,
+            allowed_tiers={"A", "B"},
+            sent_emails=known_sent,
+            extra_brands=extra_brands,
+        )
+        if not ok:
+            summary["skipped"] += 1
+            continue
+
+        composed = email_composer.compose_email(row, cfg)
+        if composed.needs_review or not (composed.subject or "").strip() or not (composed.body or "").strip():
+            summary["skipped"] += 1
+            continue
+
+        lead_payload = {
+            "email": row.get("Email") or row.get("email") or "",
+            "business": row.get("Business") or row.get("name") or "",
+            "short_name": composed.short_name,
+            "category": row.get("Category") or row.get("category") or "",
+            "industry": composed.industry,
+            "city": row.get("City") or row.get("city") or "",
+            "tier": row.get("Tier") or row.get("tier") or "",
+            "owner_name": row.get("owner_name") or "",
+            "needs_review": composed.needs_review,
+        }
+        try:
+            scheduler.enqueue_initial_email(
+                lead_payload,
+                subject=composed.subject,
+                body=composed.body,
+                approved=False,
+                allow_unapproved=True,
+                settings=cfg,
+                source_file=xlsx_path.name,
+                path=target_queue,
+                slot_offset_minutes=queued_idx * 2,
+                sent_emails=known_sent,
+            )
+            queued_idx += 1
+            summary["queued"] += 1
+        except ValueError as exc:
+            summary["errors"] += 1
+            print(f"  -> SKIPPED ({lead_payload['email'] or lead_payload['business']}): {exc}")
+
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Exhaustion-aware daily lead rotation runner")
     ap.add_argument("--category", default="", help="Override today's category from rotation.json")
@@ -224,9 +295,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--enrich-cap", type=int, default=None, help="Override enrich cap (default 50)")
     ap.add_argument("--max-attempts", type=int, default=4, help="Max fallback hops per run (default 4)")
     ap.add_argument("--dry-run", action="store_true", help="Print today's planned slot without running")
-    ap.add_argument("--mail", action="store_true", help="Pass generated .xlsx into mailer.py")
-    ap.add_argument("--send", action="store_true", help="With --mail, actually send via Gmail SMTP")
+    ap.add_argument(
+        "--mail",
+        action="store_true",
+        help="Queue eligible generated leads as unapproved drafts for UI review",
+    )
+    ap.add_argument(
+        "--send",
+        action="store_true",
+        help="Disabled for safety: unattended sending is disabled; drafts stay in queue for UI approval",
+    )
     args = ap.parse_args(argv)
+
+    if args.send:
+        print(
+            "WARNING: Unattended --send is disabled for safety; "
+            "eligible drafts are queued unapproved for UI review.",
+            file=sys.stderr,
+        )
 
     res = run_daily(
         category_override=args.category,
@@ -238,12 +324,12 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(res, indent=2))
 
     if args.mail and not args.dry_run and res.get("xlsx"):
-        import mailer
-
-        mail_argv = ["--input", res["xlsx"]]
-        if args.send:
-            mail_argv.append("--send")
-        return mailer.main(mail_argv)
+        summary = queue_generated_leads(Path(res["xlsx"]))
+        print(
+            f"Queued {summary['queued']} draft(s) for UI approval "
+            f"(skipped={summary['skipped']}, duplicates/suppressed={summary['errors']})."
+        )
+        return 0
 
     return 0 if res.get("ok") else 1
 

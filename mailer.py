@@ -19,14 +19,18 @@ import sys
 import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
 
+import suppression
+from email_composer import compose_email, rewrite_with_gemini
 from leadgen.quality import looks_like_chain
 from leadgen.templates import render_opener
+from settings_store import load_settings
 from signature import (
     build_email_html,
+    build_email_plain,
     load_signature_config,
-    render_signature_text,
     resolve_logo_src,
 )
 
@@ -74,6 +78,8 @@ NON_COMMERCIAL_CATEGORIES: set[str] = {
     "nonprofit",
     "non_profit",
     "community_center",
+    "social_or_community_service",
+    "foundation",
 }
 
 DEFAULT_NO_SITE_SUBJECT = "Quick website idea for {name} in {city}"
@@ -237,7 +243,7 @@ def load_leads(input_path: Path) -> list[dict[str, str]]:
             by_name_city.setdefault((b, c), cr)
             by_name.setdefault(b, cr)
 
-    merge_keys = [
+    merge_keys = (
         "Email",
         "email_status",
         "email_reason",
@@ -247,7 +253,14 @@ def load_leads(input_path: Path) -> list[dict[str, str]]:
         "site_reachable",
         "has_https",
         "mobile_friendly",
-    ]
+        "qualify_reason",
+        "load_ms",
+        "a11y_top_issues",
+        "Confidence",
+        "Needs render",
+        "Category (normalized)",
+        "mail_finding",
+    )
     for idx, row in enumerate(normalized):
         b = _norm_key(row.get("Business") or row.get("name"))
         c = _norm_key(row.get("City") or row.get("city"))
@@ -268,7 +281,20 @@ def _is_non_commercial(category: str) -> bool:
         return False
     if cat in NON_COMMERCIAL_CATEGORIES:
         return True
-    return any(tok in cat for tok in ("place_of_worship", "cemetery", "government", "courthouse"))
+    tokens = set(cat.split("_"))
+    if tokens & {"nonprofit", "foundation", "social_or_community_service"}:
+        return True
+    return any(
+        tok in cat
+        for tok in (
+            "place_of_worship",
+            "cemetery",
+            "government",
+            "courthouse",
+            "nonprofit",
+            "social_or_community_service",
+        )
+    )
 
 
 def _is_chain_or_giant(row: dict[str, str], extra_brands: list[str]) -> bool:
@@ -309,12 +335,12 @@ def evaluate_lead(
 
     status = (row.get("email_status") or "").strip().lower()
     allowed_statuses = {"deliverable", "risky"} if include_risky else {"deliverable"}
-    if status and status not in allowed_statuses:
-        return False, f"email_{status}"
+    if status not in allowed_statuses:
+        return False, f"email_{status or 'blank'}"
 
     tier = (row.get("Tier") or row.get("tier") or "").strip().upper()
-    if allowed_tiers and tier and tier not in allowed_tiers:
-        return False, f"tier_{tier}"
+    if allowed_tiers and tier not in allowed_tiers:
+        return False, f"tier_{tier or 'blank'}"
 
     category = row.get("Category") or row.get("category") or ""
     if exclude_noncommercial and _is_non_commercial(category):
@@ -325,6 +351,9 @@ def evaluate_lead(
 
     if dedupe_sent and email in sent_emails:
         return False, "already_sent"
+
+    if suppression.is_suppressed(email):
+        return False, "do_not_email"
 
     return True, ""
 
@@ -395,18 +424,18 @@ def render_email(
     sender_name: str = "Your Name",
     subject_template: str | None = None,
     body_template: str | None = None,
+    settings: dict | None = None,
 ) -> tuple[str, str]:
-    """Render (subject, body) from templates + lead fields."""
-    ctx = build_template_context(row, sender_name=sender_name)
-    has_website = bool(ctx["website"])
+    """Render (subject, body) using the validated composer (or explicit custom template)."""
+    if subject_template or body_template:
+        ctx = build_template_context(row, sender_name=sender_name)
+        subj_tmpl = subject_template or DEFAULT_NO_SITE_SUBJECT
+        body_tmpl = body_template or DEFAULT_NO_SITE_BODY
+        return render_opener(subj_tmpl, ctx).strip(), render_opener(body_tmpl, ctx).strip()
 
-    subj_tmpl = subject_template or (
-        DEFAULT_SITE_ISSUE_SUBJECT if has_website else DEFAULT_NO_SITE_SUBJECT
-    )
-    body_tmpl = body_template or (
-        DEFAULT_SITE_ISSUE_BODY if has_website else DEFAULT_NO_SITE_BODY
-    )
-    return render_opener(subj_tmpl, ctx).strip(), render_opener(body_tmpl, ctx).strip()
+    cfg = settings or load_settings()
+    composed = compose_email(row, cfg)
+    return composed.subject, composed.body
 
 
 def customize_with_gemini(
@@ -415,50 +444,14 @@ def customize_with_gemini(
     api_key: str,
     model: str = "gemini-3.5-flash-lite",
     sender_name: str = "Your Name",
+    settings: dict | None = None,
 ) -> tuple[str, str, bool, str]:
-    """
-    Use Gemini REST API to write a tailored (subject, body) for a lead.
-    Returns (subject, body, used_gemini, error_message).
-    Falls back cleanly to the deterministic template on missing key or error.
-    """
-    fallback_subj, fallback_body = render_email(row, sender_name=sender_name)
-    if not api_key:
-        return fallback_subj, fallback_body, False, "GEMINI_API_KEY not set"
-
-    import requests
-
-    ctx = build_template_context(row, sender_name=sender_name)
-    prompt = (
-        "Write a short, friendly, plain-English cold email (under 100 words) "
-        "from a web designer to a small local business owner.\n"
-        "IMPORTANT: Use simple everyday language that any shop owner understands. "
-        "NEVER use technical jargon like SSL, HTTPS, DNS, SPF, DMARC, SEO, render, "
-        "milliseconds, load time in ms, viewport, or CMS. Explain any website problem "
-        "in plain human terms.\n"
-        f"Business Name: {ctx['name']}\n"
-        f"Business Type: {ctx['category_label']}\n"
-        f"City: {ctx['city']}\n"
-        f"Website: {ctx['website'] or 'None'}\n"
-        f"What we noticed (plain English): {ctx['issue_plain']}\n"
-        f"Sender Name: {ctx['sender']}\n\n"
-        "Return ONLY valid JSON with keys \"subject\" and \"body\" (plain text, no markdown)."
-    )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.6, "responseMimeType": "application/json"},
-    }
-    try:
-        resp = requests.post(url, json=payload, timeout=25)
-        resp.raise_for_status()
-        data = resp.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"]
-        parsed = json.loads(text)
-        subj = str(parsed.get("subject") or "").strip() or fallback_subj
-        body = str(parsed.get("body") or "").strip() or fallback_body
-        return subj, body, True, ""
-    except Exception as exc:
-        return fallback_subj, fallback_body, False, f"{type(exc).__name__}: {exc}"
+    """Use Gemini API with strict post-validation; falls back to deterministic copy."""
+    cfg = settings or load_settings()
+    if sender_name and sender_name != "Your Name":
+        cfg = {**cfg, "sender_name": sender_name}
+    composed, used_gem, err = rewrite_with_gemini(row, cfg, api_key=api_key, model=model)
+    return composed.subject, composed.body, used_gem, err
 
 
 def send_via_gmail(
@@ -471,41 +464,73 @@ def send_via_gmail(
     sender_name: str = "",
     reply_to: str = "",
     smtp_host: str = "smtp.gmail.com",
-    smtp_port: int = 587,
-    smtp_encryption: str = "STARTTLS",
-) -> None:
-    """Send a single plain-text email via SMTP (default: smtp.gmail.com:587 STARTTLS)."""
-    if not gmail_user or not gmail_app_password:
-        raise RuntimeError("Missing GMAIL_USER or GMAIL_APP_PASSWORD in .env")
+    smtp_port: int = 465,
+    smtp_encryption: str = "SSL",
+    in_reply_to: str = "",
+    references: str = "",
+    settings: dict | None = None,
+    dry_run: bool = False,
+) -> str:
+    """Send a single multipart/alternative email via SMTP and return its Message-ID."""
+    if not (subject or "").strip() or not (body or "").strip():
+        raise ValueError("Refusing to send email with empty subject or body")
 
-    msg = EmailMessage()
-    from_header = f"{sender_name} <{gmail_user}>" if sender_name else gmail_user
-    msg["From"] = from_header
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    if reply_to:
-        msg["Reply-To"] = reply_to
+    smtp_host = (smtp_host or "smtp.gmail.com").strip()
+    try:
+        smtp_port = int(smtp_port or 465)
+    except (TypeError, ValueError):
+        smtp_port = 465
+    smtp_encryption = (smtp_encryption or ("SSL" if smtp_port == 465 else "STARTTLS")).strip().upper()
+
+    if not dry_run and (
+        not gmail_user
+        or not gmail_app_password
+        or "your.name@" in gmail_user.lower()
+        or "xxxx" in gmail_app_password.lower()
+    ):
+        raise RuntimeError("Missing or placeholder GMAIL_USER / GMAIL_APP_PASSWORD in .env")
 
     sig_cfg = load_signature_config(
         ENV_PATH,
         overrides={
             k: v
             for k, v in {
-                "SENDER_NAME": sender_name,
-                "REPLY_TO": reply_to,
-                "GMAIL_USER": gmail_user,
+                "sender_name": sender_name or None,
+                "sender_email": reply_to or gmail_user or None,
             }.items()
             if v
         },
     )
-    plain_sig = render_signature_text(sig_cfg)
-    full_plain = body.rstrip()
-    if plain_sig and plain_sig not in full_plain:
-        full_plain = f"{full_plain}\n\n{plain_sig}"
+    if settings:
+        sig_cfg = {**sig_cfg, **settings}
+
+    effective_sender = sender_name or str(sig_cfg.get("sender_name") or "").strip()
+    effective_reply_to = reply_to or str(sig_cfg.get("sender_email") or gmail_user or "").strip()
+    domain = gmail_user.split("@")[1] if "@" in (gmail_user or "") else "leadgen.local"
+    msg_id = make_msgid(domain=domain)
+
+    msg = EmailMessage()
+    from_header = (
+        formataddr((effective_sender, gmail_user))
+        if effective_sender and gmail_user
+        else (gmail_user or effective_sender)
+    )
+    msg["From"] = from_header
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg["Message-ID"] = msg_id
+    msg["Date"] = formatdate(localtime=True)
+    if effective_reply_to:
+        msg["Reply-To"] = effective_reply_to
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = references or in_reply_to
+
+    full_plain = build_email_plain(body, sig_cfg)
     msg.set_content(full_plain)
 
     logo_src, logo_path = resolve_logo_src(sig_cfg, preview=False)
-    html_body = build_email_html(body, sig_cfg, logo_src=logo_src)
+    html_body = build_email_html(body, sig_cfg, logo_src=logo_src, subject=subject)
     msg.add_alternative(html_body, subtype="html")
     if logo_path is not None and logo_path.exists():
         html_part = msg.get_payload()[-1]
@@ -517,20 +542,38 @@ def send_via_gmail(
             filename=logo_path.name,
         )
 
-    enc = (smtp_encryption or "STARTTLS").strip().upper()
+    if dry_run:
+        return msg_id
+
+    enc = smtp_encryption
     password = gmail_app_password.replace(" ", "")
-    if enc in {"SSL", "SMTPS"}:
-        with smtplib.SMTP_SSL(smtp_host, int(smtp_port), timeout=30) as smtp:
-            smtp.login(gmail_user, password)
-            smtp.send_message(msg)
-    else:
-        with smtplib.SMTP(smtp_host, int(smtp_port), timeout=30) as smtp:
-            smtp.ehlo()
-            if enc == "STARTTLS":
-                smtp.starttls()
+    try:
+        if enc in {"SSL", "SMTPS"}:
+            with smtplib.SMTP_SSL(smtp_host, int(smtp_port), timeout=30) as smtp:
+                smtp.login(gmail_user, password)
+                smtp.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, int(smtp_port), timeout=30) as smtp:
                 smtp.ehlo()
-            smtp.login(gmail_user, password)
-            smtp.send_message(msg)
+                if enc == "STARTTLS":
+                    smtp.starttls()
+                    smtp.ehlo()
+                smtp.login(gmail_user, password)
+                smtp.send_message(msg)
+    except smtplib.SMTPAuthenticationError as exc:
+        print(
+            f"[SMTP AUTH ERROR] user={gmail_user} host={smtp_host}:{smtp_port}: {exc}",
+            file=sys.stderr,
+        )
+        raise
+    except (smtplib.SMTPException, OSError) as exc:
+        print(
+            f"[SMTP ERROR] to={to_email} host={smtp_host}:{smtp_port}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        raise
+
+    return msg_id
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -542,20 +585,34 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--send", action="store_true", help="Actually send via Gmail SMTP (default is dry-run)")
     ap.add_argument("--test-to", default="", help="Override recipient email for safe 1-email testing")
     ap.add_argument("--use-gemini", action="store_true", help="Customize email copy with Gemini API")
+    ap.add_argument("--allow-fallback", action="store_true", help="Allow template fallback if --use-gemini fails")
     ap.add_argument("--include-risky", action="store_true", help="Also allow email_status=risky")
     ap.add_argument("--no-exclude-noncommercial", action="store_true", help="Keep non-commercial categories")
     ap.add_argument("--no-exclude-chains", action="store_true", help="Keep chains/big brands")
     ap.add_argument("--no-dedupe", action="store_true", help="Do not skip addresses in data/sent_log.csv")
     args = ap.parse_args(argv)
 
+    test_to = args.test_to.strip()
+    if args.test_to != "" and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", test_to):
+        print(
+            f"Error: invalid --test-to email address: {args.test_to!r}",
+            file=sys.stderr,
+        )
+        return 2
+    is_test_mode = bool(test_to)
+
     env = load_env()
-    sender_name = env.get("SENDER_NAME") or "Your Name"
+    cfg = load_settings()
+    sender_name = str(cfg.get("sender_name") or env.get("SENDER_NAME") or "Your Name")
     gmail_user = env.get("GMAIL_USER") or ""
     gmail_pass = env.get("GMAIL_APP_PASSWORD") or ""
-    reply_to = env.get("REPLY_TO") or gmail_user
+    reply_to = str(cfg.get("sender_email") or env.get("REPLY_TO") or gmail_user)
     smtp_host = env.get("SMTP_HOST") or "smtp.gmail.com"
-    smtp_port = int(env.get("SMTP_PORT") or 587)
-    smtp_encryption = env.get("SMTP_ENCRYPTION") or "STARTTLS"
+    try:
+        smtp_port = int(env.get("SMTP_PORT") or 465)
+    except (TypeError, ValueError):
+        smtp_port = 465
+    smtp_encryption = (env.get("SMTP_ENCRYPTION") or ("SSL" if smtp_port == 465 else "STARTTLS")).strip().upper()
     gemini_key = env.get("GEMINI_API_KEY") or ""
     gemini_model = env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 
@@ -580,9 +637,23 @@ def main(argv: list[str] | None = None) -> int:
             dedupe_sent=not args.no_dedupe,
         )
         if ok:
-            eligible.append(row)
+            if compose_email(row, cfg).needs_review:
+                excluded_counts["needs_review"] = excluded_counts.get("needs_review", 0) + 1
+            else:
+                eligible.append(row)
         else:
             excluded_counts[reason] = excluded_counts.get(reason, 0) + 1
+
+    seen_batch_emails: set[str] = set()
+    deduped_eligible: list[dict[str, str]] = []
+    for row in eligible:
+        em = str(row.get("Email") or row.get("email") or "").strip().lower()
+        if em in seen_batch_emails:
+            excluded_counts["duplicate_in_batch"] = excluded_counts.get("duplicate_in_batch", 0) + 1
+            continue
+        seen_batch_emails.add(em)
+        deduped_eligible.append(row)
+    eligible = deduped_eligible
 
     batch = eligible[: max(0, args.limit)]
     print(f"Input: {input_path} ({len(rows)} total rows)")
@@ -598,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     for idx, row in enumerate(batch, 1):
-        to_email = args.test_to.strip() or (row.get("Email") or "").strip()
+        to_email = test_to if is_test_mode else (row.get("Email") or "").strip()
         business = row.get("Business") or row.get("name") or ""
         category = row.get("Category") or row.get("category") or ""
         city = row.get("City") or row.get("city") or ""
@@ -606,12 +677,23 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.use_gemini:
             subj, body, used_gem, gem_err = customize_with_gemini(
-                row, api_key=gemini_key, model=gemini_model, sender_name=sender_name
+                row,
+                api_key=gemini_key,
+                model=gemini_model,
+                sender_name=sender_name,
+                settings=cfg,
             )
+            if not used_gem and not args.allow_fallback:
+                print(f"[{idx}/{len(batch)}] SKIPPED (Gemini failed: {gem_err}): {business}")
+                continue
             tag = " [gemini]" if used_gem else f" [template fallback: {gem_err}]"
         else:
-            subj, body = render_email(row, sender_name=sender_name)
+            subj, body = render_email(row, sender_name=sender_name, settings=cfg)
             tag = ""
+
+        if not (body or "").strip():
+            print(f"[{idx}/{len(batch)}] SKIPPED (empty body / needs_review): {business}")
+            continue
 
         print(f"[{idx}/{len(batch)}] Tier {tier} | {business} ({category}, {city}) -> {to_email}{tag}")
         print(f"Subject: {subj}")
@@ -631,9 +713,10 @@ def main(argv: list[str] | None = None) -> int:
                     smtp_host=smtp_host,
                     smtp_port=smtp_port,
                     smtp_encryption=smtp_encryption,
+                    settings=cfg,
                 )
                 print(f"  -> SENT to {to_email}")
-                if not args.test_to:
+                if not is_test_mode:
                     append_sent_log(
                         {
                             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -648,25 +731,27 @@ def main(argv: list[str] | None = None) -> int:
                             "error": "",
                         }
                     )
+                    sent_emails.add(to_email.lower())
                 if idx < len(batch) and args.delay > 0:
                     time.sleep(args.delay)
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 print(f"  -> FAILED: {err_msg}", file=sys.stderr)
-                append_sent_log(
-                    {
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "email": to_email,
-                        "business": business,
-                        "category": category,
-                        "city": city,
-                        "tier": tier,
-                        "subject": subj,
-                        "status": "failed",
-                        "source_file": input_path.name,
-                        "error": err_msg,
-                    }
-                )
+                if not is_test_mode:
+                    append_sent_log(
+                        {
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "email": to_email,
+                            "business": business,
+                            "category": category,
+                            "city": city,
+                            "tier": tier,
+                            "subject": subj,
+                            "status": "failed",
+                            "source_file": input_path.name,
+                            "error": err_msg,
+                        }
+                    )
                 return 1
 
     return 0

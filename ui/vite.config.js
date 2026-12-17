@@ -24,6 +24,7 @@ function leadgenApiPlugin() {
   return {
     name: "leadgen-api-autostart",
     async configureServer(server) {
+      if (process.env.LEADGEN_MANAGED_API === "1") return;
       const alreadyUp = await isPortOpen(8787);
       if (!alreadyUp) {
         const pyExe = path.join(rootDir, ".venv", "Scripts", "python.exe");

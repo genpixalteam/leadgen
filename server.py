@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,13 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import daily_leads  # noqa: E402
+import email_composer  # noqa: E402
 import mailer  # noqa: E402
+import reply_parser  # noqa: E402
+import scheduler  # noqa: E402
+import settings_store  # noqa: E402
+import signature  # noqa: E402
+import suppression  # noqa: E402
 
 EXPORTS_DIR = ROOT_DIR / "data" / "exports"
 
@@ -74,13 +81,13 @@ def _list_exports() -> list[dict]:
 def _get_leads(filename: str) -> dict:
     path = _safe_export_path(filename)
     rows = mailer.load_leads(path)
-    env = mailer.load_env()
-    sender_name = env.get("SENDER_NAME") or "Your Name"
+    cfg = settings_store.load_settings()
     sent_emails = mailer.load_sent_emails()
     extra_brands = mailer.load_exclude_brands()
 
     enriched: list[dict] = []
-    counts = {"total": len(rows), "eligible": 0, "excluded": 0, "already_sent": 0}
+    counts = {"total": len(rows), "eligible": 0, "excluded": 0, "already_sent": 0, "needs_review": 0}
+    seen_emails: set[str] = set()
 
     for idx, row in enumerate(rows):
         ok, reason = mailer.evaluate_lead(
@@ -89,19 +96,33 @@ def _get_leads(filename: str) -> dict:
             sent_emails=sent_emails,
             extra_brands=extra_brands,
         )
-        subj, body = mailer.render_email(row, sender_name=sender_name)
+        composed = email_composer.compose_email(row, cfg)
+        if ok and composed.needs_review:
+            ok = False
+            reason = "needs_review"
+        em_norm = str(row.get("Email") or row.get("email") or "").strip().lower()
+        if ok and em_norm in seen_emails:
+            ok = False
+            reason = "duplicate_in_batch"
+        elif ok and em_norm:
+            seen_emails.add(em_norm)
+
         if ok:
             counts["eligible"] += 1
         else:
             counts["excluded"] += 1
             if reason == "already_sent":
                 counts["already_sent"] += 1
+            elif reason == "needs_review":
+                counts["needs_review"] += 1
 
         enriched.append(
             {
                 "index": idx,
                 "business": row.get("Business") or row.get("name") or "",
+                "short_name": composed.short_name,
                 "category": row.get("Category") or row.get("category") or "",
+                "industry": composed.industry,
                 "city": row.get("City") or row.get("city") or "",
                 "tier": row.get("Tier") or row.get("tier") or "",
                 "score": row.get("Score") or row.get("score") or "",
@@ -114,8 +135,13 @@ def _get_leads(filename: str) -> dict:
                 "owner_name": row.get("owner_name") or "",
                 "eligible": ok,
                 "excluded_reason": reason,
-                "default_subject": subj,
-                "default_body": body,
+                "needs_review": composed.needs_review,
+                "review_reason": composed.review_reason,
+                "warnings": composed.warnings,
+                "word_count": composed.word_count,
+                "subject_length": composed.subject_length,
+                "default_subject": composed.subject,
+                "default_body": composed.body,
                 "raw": row,
             }
         )
@@ -198,6 +224,34 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 _json_response(self, 200, {"rows": rows})
                 return
 
+            if parsed.path == "/api/settings":
+                _json_response(self, 200, {"settings": settings_store.load_settings()})
+                return
+
+            if parsed.path == "/api/queue":
+                cfg = settings_store.load_settings()
+                items = scheduler.load_queue()
+                sent_today = scheduler.count_sent_today(
+                    items, cfg, sent_log_path=mailer.SENT_LOG_PATH
+                )
+                overdue_count = sum(1 for it in items if it.get("status") == "overdue")
+                _json_response(
+                    self,
+                    200,
+                    {
+                        "items": items,
+                        "sent_today": sent_today,
+                        "daily_cap": cfg.get("daily_cap", 20),
+                        "overdue_count": overdue_count,
+                        "live_sending_enabled": bool(cfg.get("live_sending_enabled", False)),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/suppression":
+                _json_response(self, 200, {"items": suppression.list_suppressed()})
+                return
+
             _json_response(self, 404, {"error": f"Unknown endpoint: {parsed.path}"})
         except FileNotFoundError as exc:
             _json_response(self, 404, {"error": str(exc)})
@@ -211,58 +265,345 @@ class LeadgenHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/preview":
                 env = mailer.load_env()
-                sender_name = body.get("sender_name") or env.get("SENDER_NAME") or "Your Name"
+                cfg = settings_store.load_settings()
                 lead_raw = body.get("raw") or body.get("lead") or {}
                 use_gemini = bool(body.get("use_gemini"))
 
                 if use_gemini:
-                    subj, text, used_gem, err = mailer.customize_with_gemini(
+                    composed, used_gem, err = email_composer.rewrite_with_gemini(
                         lead_raw,
+                        cfg,
                         api_key=env.get("GEMINI_API_KEY") or "",
                         model=env.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
-                        sender_name=sender_name,
                     )
                     _json_response(
                         self,
                         200,
-                        {"subject": subj, "body": text, "used_gemini": used_gem, "error": err},
+                        {
+                            "subject": composed.subject,
+                            "body": composed.body,
+                            "used_gemini": used_gem,
+                            "error": err,
+                            "warnings": composed.warnings,
+                            "word_count": composed.word_count,
+                            "subject_length": composed.subject_length,
+                        },
                     )
                     return
 
-                subj, text = mailer.render_email(
-                    lead_raw,
-                    sender_name=sender_name,
-                    subject_template=body.get("subject_template") or None,
-                    body_template=body.get("body_template") or None,
+                if body.get("subject_template") or body.get("body_template"):
+                    subj, text = mailer.render_email(
+                        lead_raw,
+                        sender_name=cfg.get("sender_name") or "Your Name",
+                        subject_template=body.get("subject_template") or None,
+                        body_template=body.get("body_template") or None,
+                        settings=cfg,
+                    )
+                    raw_name = str(lead_raw.get("Business") or lead_raw.get("name") or "")
+                    short_name = email_composer.normalize_business_name(
+                        raw_name, str(lead_raw.get("City") or lead_raw.get("city") or "")
+                    )
+                    warnings = email_composer.validate_email_copy(
+                        subj, text, full_name=raw_name, short_name=short_name
+                    )
+                    _json_response(
+                        self,
+                        200,
+                        {
+                            "subject": subj,
+                            "body": text,
+                            "used_gemini": False,
+                            "error": "",
+                            "warnings": warnings,
+                        },
+                    )
+                    return
+
+                composed = email_composer.compose_email(lead_raw, cfg)
+                _json_response(
+                    self,
+                    200,
+                    {
+                        "subject": composed.subject,
+                        "body": composed.body,
+                        "used_gemini": False,
+                        "error": composed.review_reason,
+                        "warnings": composed.warnings,
+                        "needs_review": composed.needs_review,
+                        "word_count": composed.word_count,
+                        "subject_length": composed.subject_length,
+                    },
+                )
+                return
+
+            if parsed.path == "/api/render-preview":
+                cfg = settings_store.load_settings()
+                subj = str(body.get("subject") or "").strip()
+                text = str(body.get("body") or "").strip()
+                raw_name = str(body.get("business") or "").strip()
+                short_name = str(body.get("short_name") or raw_name).strip()
+                logo_src, _ = signature.resolve_logo_src(cfg, preview=True)
+                html_out = signature.build_email_html(text, cfg, logo_src=logo_src)
+                plain_out = signature.build_email_plain(text, cfg)
+                warnings = email_composer.validate_email_copy(
+                    subj, text, full_name=raw_name, short_name=short_name
                 )
                 _json_response(
                     self,
                     200,
-                    {"subject": subj, "body": text, "used_gemini": False, "error": ""},
+                    {
+                        "subject": subj,
+                        "html": html_out,
+                        "plain": plain_out,
+                        "warnings": warnings,
+                        "word_count": len(text.split()),
+                        "subject_length": len(subj),
+                    },
                 )
+                return
+
+            if parsed.path == "/api/settings":
+                saved = settings_store.save_settings(body)
+                _json_response(self, 200, {"ok": True, "settings": saved})
+                return
+
+            if parsed.path == "/api/queue/enqueue":
+                cfg = settings_store.load_settings()
+                items_in = body.get("leads") or []
+                source_file = str(body.get("source_file") or "")
+                queued: list[dict] = []
+                errors: list[dict] = []
+                for idx, item in enumerate(items_in):
+                    try:
+                        q_item = scheduler.enqueue_initial_email(
+                            item,
+                            subject=str(item.get("subject") or ""),
+                            body=str(item.get("body") or ""),
+                            approved=bool(item.get("approved")),
+                            settings=cfg,
+                            source_file=source_file,
+                            slot_offset_minutes=idx * 2,
+                        )
+                        queued.append(q_item)
+                    except Exception as exc:
+                        errors.append({"business": item.get("business", ""), "error": str(exc)})
+                _json_response(self, 200, {"ok": True, "queued": queued, "errors": errors})
+                return
+
+            if parsed.path == "/api/queue/edit":
+                updated = scheduler.update_item_copy(
+                    str(body.get("id") or ""),
+                    subject=str(body.get("subject") or ""),
+                    body=str(body.get("body") or ""),
+                )
+                _json_response(self, 200, {"ok": True, "item": updated})
+                return
+
+            if parsed.path == "/api/queue/approve":
+                updated = scheduler.set_item_approval(
+                    str(body.get("id") or ""),
+                    approved=bool(body.get("approved", True)),
+                )
+                _json_response(self, 200, {"ok": True, "item": updated})
+                return
+
+            if parsed.path == "/api/queue/reschedule":
+                cfg = settings_store.load_settings()
+                updated = scheduler.reschedule_item(
+                    str(body.get("id") or ""),
+                    settings=cfg,
+                    scheduled_at=str(body.get("scheduled_at") or ""),
+                )
+                _json_response(self, 200, {"ok": True, "item": updated})
+                return
+
+            if parsed.path == "/api/queue/cancel":
+                updated = scheduler.cancel_item(
+                    str(body.get("id") or ""),
+                    reason=str(body.get("reason") or "Cancelled by user"),
+                )
+                _json_response(self, 200, {"ok": True, "item": updated})
+                return
+
+            if parsed.path == "/api/queue/mark-replied":
+                em = str(body.get("email") or "").strip().lower()
+                summary = scheduler.apply_reply_events(
+                    [{"from_email": em, "kind": "reply", "new_text": "Marked replied manually"}]
+                )
+                _json_response(self, 200, {"ok": True, "summary": summary})
+                return
+
+            if parsed.path == "/api/suppression":
+                added = suppression.add_suppressed(
+                    str(body.get("email") or ""),
+                    reason=str(body.get("reason") or "manual"),
+                    source="ui",
+                )
+                _json_response(self, 200, {"ok": True, "added": added, "items": suppression.list_suppressed()})
+                return
+
+            if parsed.path == "/api/suppression/remove":
+                removed = suppression.remove_suppressed(str(body.get("email") or ""))
+                _json_response(self, 200, {"ok": True, "removed": removed, "items": suppression.list_suppressed()})
+                return
+
+            if parsed.path == "/api/check-replies":
+                env = mailer.load_env()
+                events = reply_parser.fetch_recent_replies(
+                    gmail_user=env.get("GMAIL_USER") or "",
+                    gmail_app_password=env.get("GMAIL_APP_PASSWORD") or "",
+                )
+                summary = scheduler.apply_reply_events(events)
+                _json_response(self, 200, {"ok": True, "events_checked": len(events), "summary": summary})
                 return
 
             if parsed.path == "/api/send":
                 env = mailer.load_env()
+                cfg = settings_store.load_settings()
+                live_enabled = bool(cfg.get("live_sending_enabled", False))
                 gmail_user = env.get("GMAIL_USER") or ""
                 gmail_pass = env.get("GMAIL_APP_PASSWORD") or ""
-                sender_name = env.get("SENDER_NAME") or "Your Name"
-                reply_to = env.get("REPLY_TO") or gmail_user
+                sender_name = str(cfg.get("sender_name") or env.get("SENDER_NAME") or "Your Name")
+                reply_to = str(cfg.get("sender_email") or env.get("REPLY_TO") or gmail_user)
                 smtp_host = env.get("SMTP_HOST") or "smtp.gmail.com"
-                smtp_port = int(env.get("SMTP_PORT") or 587)
-                smtp_encryption = env.get("SMTP_ENCRYPTION") or "STARTTLS"
+                try:
+                    smtp_port = int(env.get("SMTP_PORT") or 465)
+                except (TypeError, ValueError):
+                    smtp_port = 465
+                smtp_encryption = (
+                    env.get("SMTP_ENCRYPTION") or ("SSL" if smtp_port == 465 else "STARTTLS")
+                ).strip().upper()
 
                 items = body.get("leads") or []
                 delay = max(0, int(body.get("delay", 15)))
                 test_to = (body.get("test_to") or "").strip()
                 source_file = body.get("source_file") or ""
 
+                sent_emails = mailer.load_sent_emails() if not test_to else set()
+                seen_emails: set[str] = set()
+                daily_cap = int(cfg.get("daily_cap", 20))
+                sent_today = (
+                    scheduler.count_sent_today(
+                        scheduler.load_queue(), cfg, sent_log_path=mailer.SENT_LOG_PATH
+                    )
+                    if not test_to
+                    else 0
+                )
+                now_utc = datetime.now(timezone.utc)
+
                 results: list[dict] = []
                 for idx, item in enumerate(items):
-                    to_email = test_to or (item.get("email") or "").strip()
                     subj = (item.get("subject") or "").strip()
                     text = (item.get("body") or "").strip()
                     business = item.get("business") or ""
+                    to_email = test_to or (item.get("email") or "").strip()
+                    em_low = to_email.lower()
+
+                    if not subj or not text:
+                        results.append(
+                            {
+                                "email": to_email,
+                                "business": business,
+                                "status": "failed",
+                                "error": "Empty subject or body",
+                            }
+                        )
+                        continue
+
+                    if not test_to:
+                        if not item.get("approved"):
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": "Not approved",
+                                }
+                            )
+                            continue
+
+                        short_name = str(item.get("short_name") or "").strip()
+                        if not short_name and business:
+                            short_name = email_composer.normalize_business_name(
+                                business, str(item.get("city") or "")
+                            )
+                        copy_errors = email_composer.validate_email_copy(
+                            subj, text, full_name=business, short_name=short_name
+                        )
+                        if copy_errors:
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": "; ".join(copy_errors),
+                                }
+                            )
+                            continue
+
+                        if not em_low or "@" not in em_low:
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": "Invalid recipient email",
+                                }
+                            )
+                            continue
+
+                        if em_low in sent_emails or em_low in seen_emails:
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": "Duplicate recipient (already sent or in batch)",
+                                }
+                            )
+                            continue
+
+                        if suppression.is_suppressed(to_email):
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": "Suppressed on Do-Not-Email list",
+                                }
+                            )
+                            continue
+
+                        if live_enabled and sent_today >= daily_cap:
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": f"Daily cap reached ({sent_today}/{daily_cap})",
+                                }
+                            )
+                            continue
+
+                        industry = str(
+                            item.get("industry")
+                            or email_composer.resolve_industry(
+                                str(item.get("category") or ""), str(business)
+                            ).key
+                        )
+                        if live_enabled and not scheduler.is_in_send_window(
+                            now_utc, industry=industry, settings=cfg
+                        ):
+                            results.append(
+                                {
+                                    "email": to_email,
+                                    "business": business,
+                                    "status": "failed",
+                                    "error": "Outside configured send window or in industry busy hours",
+                                }
+                            )
+                            continue
+
                     try:
                         mailer.send_via_gmail(
                             gmail_user=gmail_user,
@@ -275,8 +616,13 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                             smtp_host=smtp_host,
                             smtp_port=smtp_port,
                             smtp_encryption=smtp_encryption,
+                            settings=cfg,
+                            dry_run=not live_enabled,
                         )
+                        status_label = "sent" if live_enabled else "dry_run"
                         if not test_to:
+                            seen_emails.add(em_low)
+                        if live_enabled and not test_to:
                             mailer.append_sent_log(
                                 {
                                     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -291,15 +637,35 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                                     "error": "",
                                 }
                             )
-                        results.append({"email": to_email, "business": business, "status": "sent", "error": ""})
-                        if idx < len(items) - 1 and delay > 0:
+                            sent_emails.add(em_low)
+                            sent_today += 1
+                        results.append(
+                            {"email": to_email, "business": business, "status": status_label, "error": ""}
+                        )
+                        if live_enabled and idx < len(items) - 1 and delay > 0:
                             time.sleep(delay)
                     except Exception as exc:
                         err_msg = f"{type(exc).__name__}: {exc}"
+                        print(f"[API SEND ERROR] to={to_email}: {err_msg}", file=sys.stderr)
+                        if live_enabled and not test_to:
+                            mailer.append_sent_log(
+                                {
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    "email": to_email,
+                                    "business": business,
+                                    "category": item.get("category") or "",
+                                    "city": item.get("city") or "",
+                                    "tier": item.get("tier") or "",
+                                    "subject": subj,
+                                    "status": "failed",
+                                    "source_file": source_file,
+                                    "error": err_msg,
+                                }
+                            )
                         results.append(
                             {"email": to_email, "business": business, "status": "failed", "error": err_msg}
                         )
-                _json_response(self, 200, {"ok": True, "results": results})
+                _json_response(self, 200, {"ok": True, "dry_run": not live_enabled, "results": results})
                 return
 
             if parsed.path == "/api/generate":
@@ -323,15 +689,117 @@ class LeadgenHandler(BaseHTTPRequestHandler):
             _json_response(self, 500, {"error": f"{type(exc).__name__}: {exc}"})
 
 
+def _scheduler_loop(stop_event: threading.Event) -> None:
+    """Background loop inside server.py for scheduled sends & reply checks."""
+    while not stop_event.is_set():
+        try:
+            cfg = settings_store.load_settings()
+            env = mailer.load_env()
+            gmail_user = env.get("GMAIL_USER") or ""
+            gmail_pass = env.get("GMAIL_APP_PASSWORD") or ""
+            if (
+                gmail_user
+                and gmail_pass
+                and "your.name@" not in gmail_user.lower()
+                and "xxxx" not in gmail_pass.lower()
+            ):
+                try:
+                    events = reply_parser.fetch_recent_replies(
+                        gmail_user=gmail_user, gmail_app_password=gmail_pass, limit=30
+                    )
+                    scheduler.apply_reply_events(events)
+                except Exception as exc:
+                    print(f"[IMAP ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+
+            if cfg.get("live_sending_enabled", False):
+                try:
+                    smtp_port = int(env.get("SMTP_PORT") or 465)
+                except (TypeError, ValueError):
+                    smtp_port = 465
+                smtp_encryption = (
+                    env.get("SMTP_ENCRYPTION") or ("SSL" if smtp_port == 465 else "STARTTLS")
+                ).strip().upper()
+
+                def _dispatch(item: dict) -> str:
+                    try:
+                        msg_id = mailer.send_via_gmail(
+                            gmail_user=gmail_user,
+                            gmail_app_password=gmail_pass,
+                            to_email=item["email"],
+                            subject=item["subject"],
+                            body=item["body"],
+                            sender_name=str(cfg.get("sender_name") or ""),
+                            reply_to=str(cfg.get("sender_email") or env.get("REPLY_TO") or gmail_user),
+                            smtp_host=env.get("SMTP_HOST") or "smtp.gmail.com",
+                            smtp_port=smtp_port,
+                            smtp_encryption=smtp_encryption,
+                            in_reply_to=item.get("thread_message_id") or "",
+                            references=item.get("thread_message_id") or "",
+                            settings=cfg,
+                            dry_run=False,
+                        )
+                        mailer.append_sent_log(
+                            {
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                                "email": item["email"],
+                                "business": item.get("business") or "",
+                                "category": item.get("category") or "",
+                                "city": item.get("city") or "",
+                                "tier": item.get("tier") or "",
+                                "subject": item["subject"],
+                                "status": "sent",
+                                "source_file": item.get("source_file") or "",
+                                "error": "",
+                            }
+                        )
+                        return msg_id
+                    except Exception as exc:
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        print(f"[SCHEDULER SEND ERROR] to={item.get('email')}: {err_msg}", file=sys.stderr)
+                        mailer.append_sent_log(
+                            {
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                                "email": item.get("email") or "",
+                                "business": item.get("business") or "",
+                                "category": item.get("category") or "",
+                                "city": item.get("city") or "",
+                                "tier": item.get("tier") or "",
+                                "subject": item.get("subject") or "",
+                                "status": "failed",
+                                "source_file": item.get("source_file") or "",
+                                "error": err_msg,
+                            }
+                        )
+                        raise
+
+                scheduler.process_due_items(settings=cfg, send_fn=_dispatch)
+        except Exception as exc:
+            print(f"[SCHEDULER LOOP ERROR] {type(exc).__name__}: {exc}", file=sys.stderr)
+        stop_event.wait(60.0)
+
+
 def main() -> None:
     host, port = "127.0.0.1", 8787
     server = ThreadingHTTPServer((host, port), LeadgenHandler)
+
+    reconcile_counts = scheduler.reconcile_on_startup()
+    if reconcile_counts["overdue"] or reconcile_counts["interrupted"]:
+        print(
+            f"Startup queue check: {reconcile_counts['overdue']} overdue, "
+            f"{reconcile_counts['interrupted']} interrupted (awaiting review)"
+        )
+
+    stop_event = threading.Event()
+    worker = threading.Thread(target=_scheduler_loop, args=(stop_event,), daemon=True)
+    worker.start()
+
     print(f"Leadgen API listening on http://{host}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         server.server_close()
 
 

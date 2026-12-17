@@ -11,9 +11,14 @@ __pycache__/
 
 # Generated lead data, state & send logs
 data/exports/
+data/previews/
 data/sent_log.csv
 data/rotation_state.json
 data/signature_preview.html
+data/outreach_queue.json
+data/outreach_queue.tmp
+data/settings.json
+data/do_not_email.csv
 
 # Vite / React UI
 ui/node_modules/

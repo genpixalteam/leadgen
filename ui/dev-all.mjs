@@ -1,0 +1,85 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, "..");
+const serverPy = path.join(rootDir, "server.py");
+const venvPython = path.join(
+  rootDir,
+  ".venv",
+  process.platform === "win32" ? "Scripts\\python.exe" : "bin/python"
+);
+const pythonExe = fs.existsSync(venvPython) ? venvPython : "python";
+const viteBin = path.join(__dirname, "node_modules", "vite", "bin", "vite.js");
+
+let apiProc = null;
+let viteProc = null;
+let restarting = false;
+let shuttingDown = false;
+let debounceTimer = null;
+
+function startApi() {
+  if (shuttingDown) return;
+  apiProc = spawn(pythonExe, [serverPy], {
+    cwd: rootDir,
+    stdio: "inherit",
+  });
+  apiProc.on("exit", (code) => {
+    apiProc = null;
+    if (restarting) {
+      restarting = false;
+      startApi();
+    } else if (!shuttingDown && code !== 0 && code !== null) {
+      console.error(`[dev:all] Backend exited with code ${code}. Waiting for .py change to restart...`);
+    }
+  });
+}
+
+function restartApi(reason) {
+  if (shuttingDown) return;
+  console.log(`\n[dev:all] ${reason} -> restarting backend...`);
+  if (!apiProc) {
+    startApi();
+    return;
+  }
+  restarting = true;
+  apiProc.kill();
+}
+
+function startVite() {
+  viteProc = spawn(process.execPath, [viteBin], {
+    cwd: __dirname,
+    stdio: "inherit",
+    env: { ...process.env, LEADGEN_MANAGED_API: "1" },
+  });
+  viteProc.on("exit", (code) => {
+    if (!shuttingDown) {
+      shutdown(code ?? 0);
+    }
+  });
+}
+
+function shutdown(exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (debounceTimer) clearTimeout(debounceTimer);
+  if (apiProc) apiProc.kill();
+  if (viteProc) viteProc.kill();
+  process.exit(exitCode);
+}
+
+process.on("SIGINT", () => shutdown(0));
+process.on("SIGTERM", () => shutdown(0));
+
+fs.watch(rootDir, { persistent: true }, (_event, filename) => {
+  if (!filename || !filename.endsWith(".py")) return;
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    restartApi(`Detected change in ${filename}`);
+  }, 250);
+});
+
+startApi();
+startVite();

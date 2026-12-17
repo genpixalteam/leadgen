@@ -9,28 +9,46 @@ async function apiJson(url, options) {
   return data;
 }
 
+const WEEKDAYS = [
+  { id: 0, label: "Mon" },
+  { id: 1, label: "Tue" },
+  { id: 2, label: "Wed" },
+  { id: 3, label: "Thu" },
+  { id: 4, label: "Fri" },
+  { id: 5, label: "Sat" },
+  { id: 6, label: "Sun" },
+];
+
 export default function App() {
   const [tab, setTab] = useState("outreach");
   const [config, setConfig] = useState(null);
+  const [settings, setSettings] = useState(null);
   const [exportsList, setExportsList] = useState([]);
   const [selectedFile, setSelectedFile] = useState("");
   const [leadsData, setLeadsData] = useState({ counts: {}, leads: [] });
   const [rotation, setRotation] = useState(null);
   const [sentLog, setSentLog] = useState([]);
+  const [queueData, setQueueData] = useState({ items: [], sent_today: 0, daily_cap: 20, overdue_count: 0 });
+  const [suppressionList, setSuppressionList] = useState([]);
 
   const [filterMode, setFilterMode] = useState("eligible");
   const [search, setSearch] = useState("");
   const [checkedIndices, setCheckedIndices] = useState(new Set());
   const [activeIndex, setActiveIndex] = useState(null);
 
-  const [editMode, setEditMode] = useState("draft"); // "draft" | "template"
-  const [subjectTemplate, setSubjectTemplate] = useState("");
-  const [bodyTemplate, setBodyTemplate] = useState("");
+  const [previewMode, setPreviewMode] = useState("edit"); // "edit" | "desktop" | "mobile" | "plain"
+  const [renderedPreview, setRenderedPreview] = useState({ html: "", plain: "", warnings: [], leadIndex: null });
   const [draftsByIndex, setDraftsByIndex] = useState({});
 
   const [delaySec, setDelaySec] = useState(15);
   const [testTo, setTestTo] = useState("");
-  const [autoGeminiOnSend, setAutoGeminiOnSend] = useState(false);
+  const [newSuppressEmail, setNewSuppressEmail] = useState("");
+  const [newSuppressReason, setNewSuppressReason] = useState("manual");
+
+  const [editingQueueId, setEditingQueueId] = useState(null);
+  const [editingQueueSubject, setEditingQueueSubject] = useState("");
+  const [editingQueueBody, setEditingQueueBody] = useState("");
+
   const [genCategory, setGenCategory] = useState("");
   const [genCustomCategory, setGenCustomCategory] = useState("");
   const [genCity, setGenCity] = useState("");
@@ -44,18 +62,22 @@ export default function App() {
   const [notice, setNotice] = useState(null);
 
   async function refreshAll(preferFile) {
-    const [cfg, exp, rot, log] = await Promise.all([
+    const [cfg, setRes, exp, rot, log, qRes, supRes] = await Promise.all([
       apiJson("/api/config"),
+      apiJson("/api/settings"),
       apiJson("/api/exports"),
       apiJson("/api/rotation"),
       apiJson("/api/sent-log"),
+      apiJson("/api/queue"),
+      apiJson("/api/suppression"),
     ]);
     setConfig(cfg);
+    setSettings(setRes.settings);
     setExportsList(exp.files || []);
     setRotation(rot);
     setSentLog(log.rows || []);
-    if (!subjectTemplate) setSubjectTemplate(cfg.default_no_site_subject || "");
-    if (!bodyTemplate) setBodyTemplate(cfg.default_no_site_body || "");
+    setQueueData(qRes);
+    setSuppressionList(supRes.items || []);
 
     const target = preferFile || selectedFile || exp.files?.[0]?.name || "";
     if (target) {
@@ -69,10 +91,7 @@ export default function App() {
     try {
       const data = await apiJson(`/api/leads?file=${encodeURIComponent(filename)}`);
       setLeadsData(data);
-      const nextChecked = new Set(
-        (data.leads || []).filter((l) => l.eligible).map((l) => l.index)
-      );
-      setCheckedIndices(nextChecked);
+      setCheckedIndices(new Set());
       const first = (data.leads || []).find((l) => l.eligible) || data.leads?.[0] || null;
       setActiveIndex(first ? first.index : null);
       const initialDrafts = {};
@@ -81,6 +100,7 @@ export default function App() {
           subject: l.default_subject,
           body: l.default_body,
           gemini: false,
+          approved: false,
         };
       }
       setDraftsByIndex(initialDrafts);
@@ -97,10 +117,11 @@ export default function App() {
     const q = search.trim().toLowerCase();
     return (leadsData.leads || []).filter((l) => {
       if (filterMode === "eligible" && !l.eligible) return false;
+      if (filterMode === "needs_review" && l.excluded_reason !== "needs_review") return false;
       if (filterMode === "excluded" && l.eligible) return false;
       if (filterMode === "sent" && l.excluded_reason !== "already_sent") return false;
       if (!q) return true;
-      return [l.business, l.category, l.city, l.email, l.why]
+      return [l.business, l.short_name, l.category, l.city, l.email, l.why]
         .join(" ")
         .toLowerCase()
         .includes(q);
@@ -117,52 +138,59 @@ export default function App() {
         subject: activeLead.default_subject,
         body: activeLead.default_body,
         gemini: false,
+        approved: false,
       }
-    : { subject: "", body: "", gemini: false };
+    : { subject: "", body: "", gemini: false, approved: false };
 
-  function updateActiveDraft(patch) {
+  function updateActiveDraft(patch, { resetApproval = true } = {}) {
     if (!activeLead) return;
-    setDraftsByIndex((prev) => ({
-      ...prev,
-      [activeLead.index]: { ...activeDraft, ...patch },
-    }));
+    setDraftsByIndex((prev) => {
+      const cur = prev[activeLead.index] || activeDraft;
+      const nextApproved = resetApproval && ("subject" in patch || "body" in patch) ? false : cur.approved;
+      return {
+        ...prev,
+        [activeLead.index]: { ...cur, ...patch, approved: "approved" in patch ? patch.approved : nextApproved },
+      };
+    });
   }
 
-  async function applyTemplateToSelected() {
-    if (!activeLead) return;
-    setBusy("Applying template...");
-    setNotice(null);
-    try {
-      const targets = (leadsData.leads || []).filter(
-        (l) => checkedIndices.has(l.index) || l.index === activeLead.index
-      );
-      const updates = {};
-      for (const l of targets) {
-        const res = await apiJson("/api/preview", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            raw: l.raw,
-            subject_template: subjectTemplate,
-            body_template: bodyTemplate,
-            use_gemini: false,
-          }),
-        });
-        updates[l.index] = { subject: res.subject, body: res.body, gemini: false };
-      }
-      setDraftsByIndex((prev) => ({ ...prev, ...updates }));
-      setEditMode("draft");
-      setNotice({ type: "success", text: `Applied template to ${targets.length} lead(s).` });
-    } catch (err) {
-      setNotice({ type: "error", text: err.message });
-    } finally {
-      setBusy("");
+  useEffect(() => {
+    if (!activeLead) {
+      setRenderedPreview({ html: "", plain: "", warnings: [], leadIndex: null });
+      return;
     }
-  }
+    let cancelled = false;
+    const controller = new AbortController();
+    const delayMs = renderedPreview.leadIndex === activeLead.index ? 150 : 0;
+    const timer = setTimeout(() => {
+      apiJson("/api/render-preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          subject: activeDraft.subject,
+          body: activeDraft.body,
+          business: activeLead.business,
+          short_name: activeLead.short_name,
+        }),
+      })
+        .then((res) => {
+          if (!cancelled) {
+            setRenderedPreview({ ...res, leadIndex: activeLead.index });
+          }
+        })
+        .catch(() => {});
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeLead?.index, activeDraft.subject, activeDraft.body, previewMode]);
 
   async function customizeActiveWithGemini() {
     if (!activeLead) return;
-    setBusy("Asking Gemini to customize email...");
+    setBusy("Asking Gemini to rewrite (strict validator)...");
     setNotice(null);
     try {
       const res = await apiJson("/api/preview", {
@@ -170,13 +198,12 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ raw: activeLead.raw, use_gemini: true }),
       });
-      updateActiveDraft({ subject: res.subject, body: res.body, gemini: res.used_gemini });
-      setEditMode("draft");
+      updateActiveDraft({ subject: res.subject, body: res.body, gemini: res.used_gemini, approved: false });
       setNotice({
         type: res.used_gemini ? "success" : "error",
         text: res.used_gemini
-          ? `Gemini customized draft for ${activeLead.business}.`
-          : `Fallback to template (${res.error}).`,
+          ? `Gemini rewrote draft for ${activeLead.short_name}. Please review & approve.`
+          : `Kept deterministic template (${res.error}).`,
       });
     } catch (err) {
       setNotice({ type: "error", text: err.message });
@@ -185,113 +212,315 @@ export default function App() {
     }
   }
 
-  async function customizeAllSelectedWithGemini() {
-    const targets = (leadsData.leads || []).filter((l) => checkedIndices.has(l.index));
-    if (targets.length === 0) return;
-    setBusy(`Asking Gemini to customize ${targets.length} selected lead(s)...`);
-    setNotice(null);
-    try {
-      const updates = {};
-      let okCount = 0;
-      let lastErr = "";
-      for (let i = 0; i < targets.length; i++) {
-        const l = targets[i];
-        setBusy(`Gemini customizing ${i + 1}/${targets.length}: ${l.business}...`);
-        const res = await apiJson("/api/preview", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ raw: l.raw, use_gemini: true }),
-        });
-        updates[l.index] = { subject: res.subject, body: res.body, gemini: res.used_gemini };
-        if (res.used_gemini) okCount += 1;
-        else if (res.error) lastErr = res.error;
-      }
-      setDraftsByIndex((prev) => ({ ...prev, ...updates }));
-      setEditMode("draft");
-      setNotice({
-        type: okCount > 0 ? "success" : "error",
-        text:
-          okCount === targets.length
-            ? `Gemini customized all ${okCount} selected lead(s).`
-            : `Gemini customized ${okCount}/${targets.length} lead(s).${lastErr ? ` (${lastErr})` : ""}`,
-      });
-    } catch (err) {
-      setNotice({ type: "error", text: err.message });
-    } finally {
-      setBusy("");
-    }
-  }
-
-  async function sendLeads({ isTest }) {
+  async function queueApprovedLeads() {
     const selected = (leadsData.leads || []).filter((l) => checkedIndices.has(l.index));
-    const list = isTest ? (activeLead ? [activeLead] : selected.slice(0, 1)) : selected;
-    if (list.length === 0) {
-      setNotice({ type: "error", text: "No leads selected." });
+    const approvedList = selected.filter((l) => draftsByIndex[l.index]?.approved && !l.needs_review);
+    if (approvedList.length === 0) {
+      setNotice({ type: "error", text: "No approved eligible leads selected. Approve each email's final text first." });
       return;
     }
-    if (isTest && !testTo.trim()) {
-      setNotice({ type: "error", text: "Enter a Test To email address first." });
-      return;
-    }
-    if (!isTest && !window.confirm(`Send ${list.length} email(s) via Gmail (${delaySec}s delay)?`)) {
-      return;
-    }
-
-    setBusy(isTest ? "Sending test email..." : `Sending ${list.length} email(s)...`);
+    setBusy(`Queueing ${approvedList.length} approved email(s)...`);
     setNotice(null);
     try {
-      const latestDrafts = { ...draftsByIndex };
-      if (!isTest && autoGeminiOnSend) {
-        for (let i = 0; i < list.length; i++) {
-          const l = list[i];
-          if (!latestDrafts[l.index]?.gemini) {
-            setBusy(`Gemini customizing ${i + 1}/${list.length}: ${l.business}...`);
-            const gRes = await apiJson("/api/preview", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ raw: l.raw, use_gemini: true }),
-            });
-            latestDrafts[l.index] = {
-              subject: gRes.subject,
-              body: gRes.body,
-              gemini: gRes.used_gemini,
+      const res = await apiJson("/api/queue/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_file: selectedFile,
+          leads: approvedList.map((l) => {
+            const d = draftsByIndex[l.index];
+            return {
+              business: l.business,
+              short_name: l.short_name,
+              category: l.category,
+              industry: l.industry,
+              city: l.city,
+              tier: l.tier,
+              email: l.email,
+              owner_name: l.owner_name,
+              needs_review: l.needs_review,
+              subject: d.subject,
+              body: d.body,
+              approved: d.approved,
             };
-          }
-        }
-        setDraftsByIndex(latestDrafts);
-        setBusy(`Sending ${list.length} email(s)...`);
-      }
-
-      const payload = {
-        source_file: selectedFile,
-        delay: Number(delaySec) || 0,
-        test_to: isTest ? testTo.trim() : "",
-        leads: list.map((l) => {
-          const d = latestDrafts[l.index] || {};
-          return {
-            business: l.business,
-            category: l.category,
-            city: l.city,
-            tier: l.tier,
-            email: l.email,
-            subject: d.subject || l.default_subject,
-            body: d.body || l.default_body,
-          };
+          }),
         }),
-      };
+      });
+      const qCount = res.queued?.length || 0;
+      const errCount = res.errors?.length || 0;
+      setNotice({
+        type: errCount > 0 && qCount === 0 ? "error" : "success",
+        text: `Queued ${qCount} email(s).${errCount ? ` Skipped ${errCount}: ${res.errors[0].error}` : ""}`,
+      });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const wordCount = activeDraft.body ? activeDraft.body.trim().split(/\s+/).filter(Boolean).length : 0;
+  const subjLen = (activeDraft.subject || "").trim().length;
+  const activeWarnings = !activeLead
+    ? []
+    : renderedPreview.leadIndex === activeLead.index
+      ? renderedPreview.warnings || []
+      : activeLead.warnings || [];
+  const hasEmptySubjectOrBody = !activeDraft.subject?.trim() || !activeDraft.body?.trim();
+  const hasLengthError = subjLen >= 45 || wordCount >= 80;
+  const hasCopyWarnings = activeWarnings.length > 0;
+  const cannotApproveActive =
+    !activeLead ||
+    activeLead.needs_review ||
+    hasEmptySubjectOrBody ||
+    hasLengthError ||
+    hasCopyWarnings;
+  const cannotSendTestActive =
+    !activeLead ||
+    hasEmptySubjectOrBody ||
+    hasLengthError ||
+    hasCopyWarnings;
+
+  function approveActive(approvedValue) {
+    if (!activeLead) return;
+    if (approvedValue && cannotApproveActive) {
+      setNotice({
+        type: "error",
+        text: "Cannot approve: ensure subject and body are non-empty, within limits (<45 chars, <80 words), and have no copy warnings.",
+      });
+      return;
+    }
+    updateActiveDraft({ approved: Boolean(approvedValue) }, { resetApproval: false });
+  }
+
+  function approveAndNext() {
+    if (cannotApproveActive) {
+      setNotice({
+        type: "error",
+        text: "Cannot approve: ensure subject and body are non-empty, within limits (<45 chars, <80 words), and have no copy warnings.",
+      });
+      return;
+    }
+    const nextDrafts = {
+      ...draftsByIndex,
+      [activeLead.index]: { ...activeDraft, approved: true },
+    };
+    setDraftsByIndex(nextDrafts);
+    const nextLead = filteredLeads.find(
+      (l) => l.index !== activeLead.index && checkedIndices.has(l.index) && !l.needs_review && !nextDrafts[l.index]?.approved
+    );
+    if (nextLead) {
+      setActiveIndex(nextLead.index);
+    }
+  }
+
+  function approveAllChecked() {
+    const updates = {};
+    let count = 0;
+    let skipped = 0;
+    for (const l of leadsData.leads || []) {
+      if (checkedIndices.has(l.index) && !l.needs_review && l.eligible) {
+        const cur = draftsByIndex[l.index] || {
+          subject: l.default_subject,
+          body: l.default_body,
+          gemini: false,
+        };
+        const subjTrim = (cur.subject || "").trim();
+        const bodyTrim = (cur.body || "").trim();
+        const wc = bodyTrim ? bodyTrim.split(/\s+/).filter(Boolean).length : 0;
+        const rowWarnings =
+          activeLead?.index === l.index
+            ? activeWarnings
+            : cur.subject === l.default_subject && cur.body === l.default_body
+              ? l.warnings || []
+              : [];
+        if (subjTrim && bodyTrim && subjTrim.length < 45 && wc < 80 && rowWarnings.length === 0) {
+          updates[l.index] = { ...cur, approved: true };
+          count += 1;
+        } else {
+          skipped += 1;
+        }
+      }
+    }
+    setDraftsByIndex((prev) => ({ ...prev, ...updates }));
+    setNotice({
+      type: count === 0 && skipped > 0 ? "error" : "success",
+      text: `Approved ${count} checked lead(s).${skipped ? ` Skipped ${skipped} with empty/invalid copy or warnings.` : ""}`,
+    });
+  }
+
+  async function sendApprovedNow() {
+    const selected = (leadsData.leads || []).filter((l) => checkedIndices.has(l.index));
+    const approvedList = selected.filter((l) => draftsByIndex[l.index]?.approved && !l.needs_review);
+    if (approvedList.length === 0) {
+      setNotice({ type: "error", text: "No approved leads selected. Approve emails first." });
+      return;
+    }
+    if (
+      settings?.live_sending_enabled &&
+      !window.confirm(`Send ${approvedList.length} approved email(s) right now via Gmail?`)
+    ) {
+      return;
+    }
+    setBusy(`Sending ${approvedList.length} approved email(s)...`);
+    setNotice(null);
+    try {
       const res = await apiJson("/api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          source_file: selectedFile,
+          delay: Number(delaySec) || 0,
+          test_to: "",
+          leads: approvedList.map((l) => {
+            const d = draftsByIndex[l.index];
+            return {
+              business: l.business,
+              category: l.category,
+              city: l.city,
+              tier: l.tier,
+              email: l.email,
+              subject: d.subject,
+              body: d.body,
+              approved: true,
+            };
+          }),
+        }),
       });
-      const sentCount = (res.results || []).filter((r) => r.status === "sent").length;
-      const failCount = (res.results || []).length - sentCount;
-      const firstErr = (res.results || []).find((r) => r.error)?.error || "";
+      const okCount = (res.results || []).filter((r) => r.status !== "failed").length;
+      const failCount = (res.results || []).length - okCount;
       setNotice({
         type: failCount > 0 ? "error" : "success",
-        text: isTest
-          ? `Test email ${sentCount ? "sent" : `failed: ${firstErr}`} (${testTo.trim()}).`
-          : `Sent ${sentCount} email(s), failed ${failCount}.${firstErr ? ` First error: ${firstErr}` : ""}`,
+        text: res.dry_run
+          ? `Dry-run simulated ${okCount} email(s) (enable Live Sending in Settings to send real emails).`
+          : `Sent ${okCount} email(s), failed ${failCount}.`,
+      });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function sendTestEmail() {
+    if (!activeLead) return;
+    if (hasEmptySubjectOrBody || hasLengthError || hasCopyWarnings) {
+      setNotice({
+        type: "error",
+        text: "Fix empty subject/body, length limits (<45 chars, <80 words), or copy warnings before sending a test email.",
+      });
+      return;
+    }
+    if (!testTo.trim()) {
+      setNotice({ type: "error", text: "Enter a Test To email address first." });
+      return;
+    }
+    setBusy("Sending test email...");
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_file: selectedFile,
+          delay: 0,
+          test_to: testTo.trim(),
+          leads: [
+            {
+              business: activeLead.business,
+              category: activeLead.category,
+              city: activeLead.city,
+              tier: activeLead.tier,
+              email: activeLead.email,
+              subject: activeDraft.subject,
+              body: activeDraft.body,
+              approved: true,
+            },
+          ],
+        }),
+      });
+      const first = res.results?.[0];
+      setNotice({
+        type: first?.status === "failed" ? "error" : "success",
+        text: res.dry_run
+          ? `Dry-run simulated test for ${testTo.trim()} (enable Live Sending in Settings to dispatch SMTP).`
+          : `Test email ${first?.status} to ${testTo.trim()}.`,
+      });
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function saveSettingsForm(e) {
+    e.preventDefault();
+    setBusy("Saving settings...");
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(settings),
+      });
+      setSettings(res.settings);
+      setNotice({ type: "success", text: "Settings saved." });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function checkRepliesNow() {
+    setBusy("Checking Gmail IMAP for replies...");
+    setNotice(null);
+    try {
+      const res = await apiJson("/api/check-replies", { method: "POST", body: "{}" });
+      setNotice({
+        type: "success",
+        text: `Checked ${res.events_checked} inbox messages (opt-outs: ${res.summary.opt_out}, replies: ${res.summary.replied}, ambiguous: ${res.summary.ambiguous}).`,
+      });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function saveQueueEdit(itemId) {
+    if (!editingQueueSubject.trim() || !editingQueueBody.trim()) {
+      setNotice({ type: "error", text: "Subject and body cannot be empty." });
+      return;
+    }
+    setBusy("Saving edit (resets approval)...");
+    setNotice(null);
+    try {
+      await apiJson("/api/queue/edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: itemId, subject: editingQueueSubject, body: editingQueueBody }),
+      });
+      setEditingQueueId(null);
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function queueAction(endpoint, payload) {
+    setBusy("Updating queue...");
+    try {
+      await apiJson(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
       });
       await refreshAll(selectedFile);
     } catch (err) {
@@ -333,28 +562,24 @@ export default function App() {
     }
   }
 
-  function toggleRow(index) {
-    setCheckedIndices((prev) => {
-      const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
-  }
+  const overdueItems = (queueData.items || []).filter((it) => it.status === "overdue");
 
   return (
     <div className="layout">
       <aside className="sidebar">
-        <div className="brand">Leadgen Outreach UI</div>
+        <div className="brand">Leadgen Studio</div>
 
         <div className="card">
-          <h3>Environment</h3>
+          <h3>Safety & Status</h3>
           <div className="pill-row">
-            <span className={`pill ${config?.gmail_configured ? "ok" : "warn"}`}>
-              Gmail: {config?.gmail_configured ? config.gmail_user : "Not configured"}
+            <span className={`pill ${settings?.live_sending_enabled ? "bad" : "ok"}`}>
+              {settings?.live_sending_enabled ? "LIVE SENDING ON" : "DRY-RUN SAFE MODE"}
             </span>
-            <span className={`pill ${config?.gemini_configured ? "ok" : "warn"}`}>
-              Gemini: {config?.gemini_configured ? "Ready" : "Optional"}
+            <span className={`pill ${config?.gmail_configured ? "ok" : "warn"}`}>
+              Gmail: {config?.gmail_configured ? "Connected" : "Not configured"}
+            </span>
+            <span className="pill">
+              Today: {queueData.sent_today ?? 0} / {queueData.daily_cap ?? 20}
             </span>
           </div>
         </div>
@@ -365,11 +590,7 @@ export default function App() {
             <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12 }}>
               <label style={{ color: "var(--muted)" }}>
                 Category
-                <select
-                  value={genCategory}
-                  onChange={(e) => setGenCategory(e.target.value)}
-                  style={{ width: "100%", marginTop: 2 }}
-                >
+                <select value={genCategory} onChange={(e) => setGenCategory(e.target.value)} style={{ width: "100%", marginTop: 2 }}>
                   <option value="">Today's Rotation ({rotation.planned.category})</option>
                   <option value="all">All Categories</option>
                   {(rotation.categories || []).map((c) => (
@@ -379,20 +600,11 @@ export default function App() {
                 </select>
               </label>
               {genCategory === "__custom__" && (
-                <input
-                  placeholder="e.g. bakery, jeweler"
-                  value={genCustomCategory}
-                  onChange={(e) => setGenCustomCategory(e.target.value)}
-                />
+                <input placeholder="e.g. bakery, jeweler" value={genCustomCategory} onChange={(e) => setGenCustomCategory(e.target.value)} />
               )}
-
               <label style={{ color: "var(--muted)" }}>
                 City
-                <select
-                  value={genCity}
-                  onChange={(e) => setGenCity(e.target.value)}
-                  style={{ width: "100%", marginTop: 2 }}
-                >
+                <select value={genCity} onChange={(e) => setGenCity(e.target.value)} style={{ width: "100%", marginTop: 2 }}>
                   <option value="">Auto ({rotation.planned.city})</option>
                   {(rotation.config?.cities || []).map((c) => (
                     <option key={c} value={c}>{c}</option>
@@ -401,83 +613,21 @@ export default function App() {
                 </select>
               </label>
               {genCity === "__custom__" && (
-                <input
-                  placeholder="e.g. Navsari, Gujarat, India"
-                  value={genCustomCity}
-                  onChange={(e) => setGenCustomCity(e.target.value)}
-                />
+                <input placeholder="e.g. Navsari, Gujarat, India" value={genCustomCity} onChange={(e) => setGenCustomCity(e.target.value)} />
               )}
-
-              <label style={{ color: "var(--muted)" }}>
-                Vertical
-                <select
-                  value={genVertical}
-                  onChange={(e) => setGenVertical(e.target.value)}
-                  style={{ width: "100%", marginTop: 2 }}
-                >
-                  <option value="">Auto ({rotation.planned.vertical})</option>
-                  {(rotation.verticals || []).map((v) => (
-                    <option key={v} value={v}>{v}</option>
-                  ))}
-                </select>
-              </label>
-
               <label style={{ color: "var(--muted)" }}>
                 Source
-                <select
-                  value={genSource}
-                  onChange={(e) => setGenSource(e.target.value)}
-                  style={{ width: "100%", marginTop: 2 }}
-                >
+                <select value={genSource} onChange={(e) => setGenSource(e.target.value)} style={{ width: "100%", marginTop: 2 }}>
                   <option value="">Auto ({rotation.planned.source})</option>
                   <option value="osm">osm (fast ~45s)</option>
                   <option value="overture">overture</option>
                 </select>
               </label>
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                <label style={{ color: "var(--muted)" }}>
-                  Total Limit
-                  <input
-                    type="number"
-                    min={1}
-                    max={1000}
-                    value={genLimit}
-                    onChange={(e) => setGenLimit(e.target.value)}
-                    style={{ width: "100%", marginTop: 2 }}
-                  />
-                </label>
-                <label style={{ color: "var(--muted)" }}>
-                  Enrich Cap
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={genEnrichCap}
-                    onChange={(e) => setGenEnrichCap(e.target.value)}
-                    style={{ width: "100%", marginTop: 2 }}
-                  />
-                </label>
-              </div>
-
-              <label style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--muted)", marginTop: 2 }}>
-                <input
-                  type="checkbox"
-                  checked={genExcludeSeen}
-                  onChange={(e) => setGenExcludeSeen(e.target.checked)}
-                />
-                Skip already-seen leads
-              </label>
             </div>
           ) : (
             <div style={{ fontSize: 12, color: "var(--muted)" }}>Loading...</div>
           )}
-          <button
-            className="btn primary"
-            style={{ width: "100%", marginTop: 10 }}
-            disabled={Boolean(busy)}
-            onClick={generateDailyBatch}
-          >
+          <button className="btn primary" style={{ width: "100%", marginTop: 10 }} disabled={Boolean(busy)} onClick={generateDailyBatch}>
             Generate Leads
           </button>
         </div>
@@ -495,9 +645,7 @@ export default function App() {
                 }}
               >
                 <div className="export-name">{f.name}</div>
-                <div className="export-meta">
-                  {f.size_kb} KB {f.has_crm_csv ? "• CRM paired" : "• XLSX only"}
-                </div>
+                <div className="export-meta">{f.size_kb} KB {f.has_crm_csv ? "• CRM paired" : "• XLSX only"}</div>
               </button>
             ))}
           </div>
@@ -507,63 +655,64 @@ export default function App() {
       <main className="main">
         <div className="topbar">
           <div className="tabs">
-            <button
-              className={`btn ${tab === "outreach" ? "active" : ""}`}
-              onClick={() => setTab("outreach")}
-            >
+            <button className={`btn ${tab === "outreach" ? "active" : ""}`} onClick={() => setTab("outreach")}>
               Outreach & Preview
             </button>
-            <button
-              className={`btn ${tab === "sent" ? "active" : ""}`}
-              onClick={() => setTab("sent")}
-            >
+            <button className={`btn ${tab === "queue" ? "active" : ""}`} onClick={() => setTab("queue")}>
+              Queue & Follow-ups ({(queueData.items || []).filter((i) => ["queued", "overdue", "ambiguous_review", "ooo_review", "interrupted"].includes(i.status)).length})
+            </button>
+            <button className={`btn ${tab === "suppression" ? "active" : ""}`} onClick={() => setTab("suppression")}>
+              Do-Not-Email ({suppressionList.length})
+            </button>
+            <button className={`btn ${tab === "sent" ? "active" : ""}`} onClick={() => setTab("sent")}>
               Sent Log ({sentLog.length})
+            </button>
+            <button className={`btn ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")}>
+              Settings
             </button>
           </div>
           <div className="stats">
             <span>File: <strong>{selectedFile || "—"}</strong></span>
-            <span>Total: {leadsData.counts?.total ?? 0}</span>
             <span>Eligible: {leadsData.counts?.eligible ?? 0}</span>
-            <span>Selected: {checkedIndices.size}</span>
+            <span>Needs review: {leadsData.counts?.needs_review ?? 0}</span>
           </div>
         </div>
 
+        {overdueItems.length > 0 && (
+          <div className="banner error">
+            <strong>{overdueItems.length} overdue email(s)</strong> were paused on startup (no catch-up bursts).{" "}
+            <button className="btn" style={{ marginLeft: 8, padding: "3px 8px" }} onClick={() => setTab("queue")}>
+              Review Overdue
+            </button>
+          </div>
+        )}
         {busy && <div className="banner">{busy}</div>}
         {notice && <div className={`banner ${notice.type}`}>{notice.text}</div>}
 
-        {tab === "outreach" ? (
+        {tab === "outreach" && (
           <div className="workspace">
             <div>
               <div className="toolbar">
-                {["eligible", "excluded", "sent", "all"].map((m) => (
-                  <button
-                    key={m}
-                    className={`btn ${filterMode === m ? "active" : ""}`}
-                    onClick={() => setFilterMode(m)}
-                  >
-                    {m.charAt(0).toUpperCase() + m.slice(1)}
+                {["eligible", "needs_review", "excluded", "sent", "all"].map((m) => (
+                  <button key={m} className={`btn ${filterMode === m ? "active" : ""}`} onClick={() => setFilterMode(m)}>
+                    {m.replace("_", " ")}
                   </button>
                 ))}
-                <input
-                  type="text"
-                  placeholder="Search business, city, email..."
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  style={{ flex: 1, minWidth: 160 }}
-                />
                 <button
                   className="btn"
-                  onClick={() =>
-                    setCheckedIndices(
-                      new Set(filteredLeads.filter((l) => l.eligible).map((l) => l.index))
-                    )
-                  }
+                  onClick={() => {
+                    const eligibleIndices = (leadsData.leads || []).filter((l) => l.eligible).map((l) => l.index);
+                    setCheckedIndices(new Set(eligibleIndices));
+                  }}
                 >
                   Select Eligible
                 </button>
-                <button className="btn" onClick={() => setCheckedIndices(new Set())}>
-                  Clear
-                </button>
+                {checkedIndices.size > 0 && (
+                  <button className="btn" onClick={() => setCheckedIndices(new Set())}>
+                    Clear ({checkedIndices.size})
+                  </button>
+                )}
+                <input type="text" placeholder="Search business, city, email..." value={search} onChange={(e) => setSearch(e.target.value)} style={{ flex: 1, minWidth: 140 }} />
               </div>
 
               <div className="table-wrap">
@@ -571,48 +720,54 @@ export default function App() {
                   <thead>
                     <tr>
                       <th style={{ width: 28 }}></th>
-                      <th>Tier</th>
                       <th>Business</th>
-                      <th>Category / City</th>
+                      <th>Industry / City</th>
                       <th>Email</th>
                       <th>Status</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredLeads.map((l) => (
-                      <tr
-                        key={l.index}
-                        className={`lead-row ${activeIndex === l.index ? "selected-preview" : ""}`}
-                        onClick={() => setActiveIndex(l.index)}
-                      >
-                        <td onClick={(e) => e.stopPropagation()}>
-                          <input
-                            type="checkbox"
-                            checked={checkedIndices.has(l.index)}
-                            onChange={() => toggleRow(l.index)}
-                          />
-                        </td>
-                        <td>
-                          <span className={`tier-badge tier-${l.tier}`}>{l.tier || "—"}</span>
-                        </td>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>{l.business}</div>
-                          <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.why}</div>
-                        </td>
-                        <td>
-                          <div>{l.category}</div>
-                          <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.city}</div>
-                        </td>
-                        <td style={{ wordBreak: "break-all" }}>{l.email || "—"}</td>
-                        <td>
-                          {l.eligible ? (
-                            <span className="pill ok">eligible</span>
-                          ) : (
-                            <span className="pill bad">{l.excluded_reason}</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                    {filteredLeads.map((l) => {
+                      const d = draftsByIndex[l.index];
+                      return (
+                        <tr key={l.index} className={`lead-row ${activeIndex === l.index ? "selected-preview" : ""}`} onClick={() => setActiveIndex(l.index)}>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={checkedIndices.has(l.index)}
+                              onChange={() =>
+                                setCheckedIndices((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(l.index)) next.delete(l.index);
+                                  else next.add(l.index);
+                                  return next;
+                                })
+                              }
+                            />
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{l.short_name || l.business}</div>
+                            <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.why || "No verified observation"}</div>
+                          </td>
+                          <td>
+                            <div>{l.industry}</div>
+                            <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.city}</div>
+                          </td>
+                          <td className="email-cell" title={l.email || ""}>{l.email || "—"}</td>
+                          <td>
+                            {l.needs_review ? (
+                              <span className="pill warn">Needs review</span>
+                            ) : d?.approved ? (
+                              <span className="pill ok">Approved</span>
+                            ) : l.eligible ? (
+                              <span className="pill">Draft</span>
+                            ) : (
+                              <span className="pill bad">{l.excluded_reason}</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -620,199 +775,347 @@ export default function App() {
 
             <div className="preview-pane">
               <div className="tabs" style={{ width: "100%", display: "flex", gap: 6 }}>
-                <button
-                  className={`btn ${editMode === "draft" ? "active" : ""}`}
-                  style={{ flex: 1 }}
-                  onClick={() => setEditMode("draft")}
-                >
-                  This Lead&apos;s Email
-                </button>
-                <button
-                  className={`btn ${editMode === "template" ? "active" : ""}`}
-                  style={{ flex: 1 }}
-                  onClick={() => setEditMode("template")}
-                >
-                  Bulk Template (All Leads)
-                </button>
+                {[
+                  { id: "edit", label: "Edit Text" },
+                  { id: "desktop", label: "Desktop (560px)" },
+                  { id: "mobile", label: "Mobile (360px)" },
+                  { id: "plain", label: "Plain Text" },
+                ].map((m) => (
+                  <button key={m.id} className={`btn ${previewMode === m.id ? "active" : ""}`} style={{ flex: 1, fontSize: 12 }} onClick={() => setPreviewMode(m.id)}>
+                    {m.label}
+                  </button>
+                ))}
               </div>
 
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 6,
-                  padding: "6px 8px",
-                  borderRadius: 8,
-                  background: "rgba(16, 185, 129, 0.08)",
-                  border: "1px solid rgba(16, 185, 129, 0.25)",
-                  flexWrap: "wrap",
-                }}
-              >
-                <span style={{ fontSize: 11, fontWeight: 600, color: "#34d399" }}>
-                  Gemini AI
-                </span>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <button
-                    className="btn"
-                    style={{ padding: "4px 9px", fontSize: 12 }}
-                    disabled={!activeLead || Boolean(busy)}
-                    onClick={customizeActiveWithGemini}
-                    title="Rewrite only the currently previewed lead with Gemini"
-                  >
-                    Rewrite This Lead
-                  </button>
-                  <button
-                    className="btn"
-                    style={{ padding: "4px 9px", fontSize: 12 }}
-                    disabled={checkedIndices.size === 0 || Boolean(busy)}
-                    onClick={customizeAllSelectedWithGemini}
-                    title="Rewrite every checked lead with Gemini"
-                  >
-                    Rewrite All Selected ({checkedIndices.size})
-                  </button>
-                </div>
-              </div>
+              {activeLead ? (
+                <>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+                    <span>
+                      To: <strong>{activeLead.email || "No email"}</strong>
+                    </span>
+                    <div className="pill-row">
+                      <span className={`pill ${subjLen >= 45 ? "bad" : "ok"}`}>{subjLen}/44 chars</span>
+                      <span className={`pill ${wordCount >= 80 ? "bad" : "ok"}`}>{wordCount}/79 words</span>
+                      <button className="btn" style={{ padding: "3px 8px", fontSize: 11 }} disabled={activeLead.needs_review || Boolean(busy)} onClick={customizeActiveWithGemini}>
+                        Gemini Rewrite
+                      </button>
+                    </div>
+                  </div>
 
-              {editMode === "draft" ? (
-                activeLead ? (
-                  <>
+                  {activeLead.needs_review && (
+                    <div className="banner error" style={{ fontSize: 12 }}>
+                      <strong>Needs review:</strong> {activeLead.review_reason}. Cannot be queued without a verified observation.
+                    </div>
+                  )}
+
+                  {activeWarnings.length > 0 && (
                     <div
+                      className="banner"
                       style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
                         fontSize: 12,
-                        color: "var(--muted)",
-                        flexWrap: "wrap",
+                        borderColor: "rgba(245, 158, 11, 0.6)",
+                        background: "rgba(245, 158, 11, 0.12)",
+                        color: "#fde68a",
                       }}
                     >
-                      <span>
-                        To: <strong style={{ color: "var(--text)" }}>{activeLead.email || "No email"}</strong>{" "}
-                        ({activeLead.business})
-                      </span>
-                      <span
-                        className={`pill ${
-                          activeDraft.gemini ? "ok" : draftsByIndex[activeLead.index] ? "warn" : ""
-                        }`}
-                      >
-                        {activeDraft.gemini
-                          ? "Gemini AI"
-                          : draftsByIndex[activeLead.index]
-                          ? "Custom Edited"
-                          : "Standard Template"}
-                      </span>
+                      <strong>Copy warnings:</strong>
+                      <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
+                        {activeWarnings.map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                      </ul>
                     </div>
-                    <div>
-                      <div className="field-label">Subject</div>
-                      <input
-                        type="text"
-                        style={{ width: "100%" }}
-                        value={activeDraft.subject}
-                        onChange={(e) => updateActiveDraft({ subject: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <div className="field-label">Body</div>
-                      <textarea
-                        rows={11}
-                        value={activeDraft.body}
-                        onChange={(e) => updateActiveDraft({ body: e.target.value })}
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <div style={{ color: "var(--muted)" }}>Select a lead row to preview.</div>
-                )
-              ) : (
-                <>
-                  <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                    Tokens: {"{name}"}, {"{category_label}"}, {"{city}"}, {"{website}"}, {"{issue_plain}"}, {"{sender}"}
-                  </div>
-                  <div>
-                    <div className="field-label">Subject Template</div>
-                    <input
-                      type="text"
-                      style={{ width: "100%" }}
-                      value={subjectTemplate}
-                      onChange={(e) => setSubjectTemplate(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <div className="field-label">Body Template</div>
-                    <textarea
-                      rows={10}
-                      value={bodyTemplate}
-                      onChange={(e) => setBodyTemplate(e.target.value)}
-                    />
-                  </div>
-                  <button className="btn" disabled={Boolean(busy)} onClick={applyTemplateToSelected}>
-                    Apply Template to Selected Leads
-                  </button>
-                </>
-              )}
+                  )}
 
-              <div className="card" style={{ marginTop: 4 }}>
-                <h3>Manual Send Controls</h3>
-                <div className="toolbar" style={{ marginBottom: 8 }}>
-                  <label style={{ fontSize: 12, color: "var(--muted)" }}>
-                    Delay (s):{" "}
-                    <input
-                      type="number"
-                      min={0}
-                      max={120}
-                      value={delaySec}
-                      onChange={(e) => setDelaySec(e.target.value)}
-                      style={{ width: 64 }}
-                    />
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="Test recipient email (optional)"
-                    value={testTo}
-                    onChange={(e) => setTestTo(e.target.value)}
-                    style={{ flex: 1 }}
-                  />
-                  <button
-                    className="btn"
-                    disabled={Boolean(busy) || !config?.gmail_configured}
-                    onClick={() => sendLeads({ isTest: true })}
-                  >
-                    Send Test
-                  </button>
-                </div>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 12,
-                    color: "var(--muted)",
-                    marginBottom: 8,
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={autoGeminiOnSend}
-                    onChange={(e) => setAutoGeminiOnSend(e.target.checked)}
-                  />
-                  Auto-customize all selected with Gemini before sending
-                </label>
-                <button
-                  className="btn primary"
-                  style={{ width: "100%" }}
-                  disabled={Boolean(busy) || checkedIndices.size === 0 || !config?.gmail_configured}
-                  onClick={() => sendLeads({ isTest: false })}
-                >
-                  {config?.gmail_configured
-                    ? `Send Selected via Gmail (${checkedIndices.size})`
-                    : "Configure D:\\leadgen\\.env to Enable Sending"}
-                </button>
-              </div>
+                  {previewMode === "edit" && (
+                    <>
+                      <div>
+                        <div className="field-label">Subject</div>
+                        <input
+                          type="text"
+                          style={{ width: "100%" }}
+                          value={activeDraft.subject}
+                          onChange={(e) => updateActiveDraft({ subject: e.target.value })}
+                        />
+                      </div>
+                      <div>
+                        <div className="field-label">Body (editing resets approval)</div>
+                        <textarea
+                          rows={9}
+                          value={activeDraft.body}
+                          onChange={(e) => updateActiveDraft({ body: e.target.value })}
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {(previewMode === "desktop" || previewMode === "mobile") && (
+                    <div className="preview-frame-wrap">
+                      <div
+                        className="preview-card"
+                        style={{
+                          width: previewMode === "mobile" ? 360 : "100%",
+                          maxWidth: previewMode === "mobile" ? "100%" : 560,
+                        }}
+                      >
+                        <div className="preview-subject-bar">
+                          {activeDraft.subject || "(No subject)"}
+                        </div>
+                        <iframe
+                          title="Email Preview"
+                          className="preview-iframe"
+                          srcDoc={renderedPreview.html || ""}
+                          onLoad={(e) => {
+                            try {
+                              const doc = e.currentTarget.contentWindow?.document;
+                              if (doc?.documentElement) {
+                                e.currentTarget.style.height = `${doc.documentElement.scrollHeight + 4}px`;
+                              }
+                            } catch {
+                              // Ignore cross-origin
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {previewMode === "plain" && (
+                    <pre style={{ background: "var(--bg)", padding: 12, borderRadius: 8, border: "1px solid var(--border)", whiteSpace: "pre-wrap", fontSize: 12.5, margin: 0 }}>
+                      {renderedPreview.plain || activeDraft.body}
+                    </pre>
+                  )}
+
+                  <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600 }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(activeDraft.approved)}
+                          disabled={cannotApproveActive && !activeDraft.approved}
+                          onChange={(e) => approveActive(e.target.checked)}
+                        />
+                        Approve this email
+                      </label>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="btn"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          disabled={cannotApproveActive || Boolean(busy)}
+                          onClick={approveAndNext}
+                        >
+                          Approve &amp; Next
+                        </button>
+                        <button
+                          className="btn"
+                          style={{ padding: "5px 10px", fontSize: 12 }}
+                          disabled={checkedIndices.size === 0 || Boolean(busy)}
+                          onClick={approveAllChecked}
+                        >
+                          Approve All ({checkedIndices.size})
+                        </button>
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const approvedCount = (leadsData.leads || []).filter(
+                        (l) => checkedIndices.has(l.index) && draftsByIndex[l.index]?.approved && !l.needs_review
+                      ).length;
+                      return (
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <button
+                            className="btn primary"
+                            style={{ flex: 1 }}
+                            disabled={Boolean(busy) || approvedCount === 0}
+                            onClick={queueApprovedLeads}
+                            title="Schedule approved emails during Mon-Sat 10:00-18:00 avoiding busy hours"
+                          >
+                            Schedule Approved ({approvedCount})
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ flex: 1 }}
+                            disabled={Boolean(busy) || approvedCount === 0}
+                            onClick={sendApprovedNow}
+                            title="Send approved emails immediately (respects Dry-Run Safe Mode)"
+                          >
+                            Send Now ({approvedCount})
+                          </button>
+                        </div>
+                      );
+                    })()}
+
+                    <div className="toolbar" style={{ marginBottom: 0 }}>
+                      <input type="email" placeholder="Test email address..." value={testTo} onChange={(e) => setTestTo(e.target.value)} style={{ flex: 1 }} />
+                      <button className="btn" disabled={cannotSendTestActive || Boolean(busy)} onClick={sendTestEmail}>
+                        Send Test
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div style={{ color: "var(--muted)" }}>Select a lead row to preview.</div>
+              )}
             </div>
           </div>
-        ) : (
+        )}
+
+        {tab === "queue" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="toolbar">
+              <button className="btn" disabled={Boolean(busy)} onClick={checkRepliesNow}>
+                Check Replies (IMAP)
+              </button>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                Every queued initial & follow-up email requires approval. Edits reset approval.
+              </span>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Stage</th>
+                    <th>Business / Email</th>
+                    <th>Subject & Body</th>
+                    <th>Scheduled</th>
+                    <th>Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(queueData.items || []).map((it) => (
+                    <tr key={it.id}>
+                      <td><span className="pill">{it.stage}</span></td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{it.short_name || it.business}</div>
+                        <div style={{ fontSize: 11, color: "var(--muted)" }}>{it.email}</div>
+                      </td>
+                      <td style={{ maxWidth: 340 }}>
+                        {editingQueueId === it.id ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <input type="text" value={editingQueueSubject} onChange={(e) => setEditingQueueSubject(e.target.value)} />
+                            <textarea rows={4} value={editingQueueBody} onChange={(e) => setEditingQueueBody(e.target.value)} />
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                className="btn primary"
+                                disabled={!editingQueueSubject.trim() || !editingQueueBody.trim() || Boolean(busy)}
+                                onClick={() => saveQueueEdit(it.id)}
+                              >
+                                Save (Resets Approval)
+                              </button>
+                              <button className="btn" onClick={() => setEditingQueueId(null)}>Cancel</button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ fontWeight: 600 }}>{it.subject}</div>
+                            <div style={{ fontSize: 11, color: "var(--muted)", whiteSpace: "pre-wrap" }}>{it.body}</div>
+                            {it.error && <div style={{ fontSize: 11, color: "#fca5a5", marginTop: 4 }}>{it.error}</div>}
+                          </>
+                        )}
+                      </td>
+                      <td style={{ fontSize: 11, whiteSpace: "nowrap" }}>{(it.scheduled_at || "").slice(0, 16).replace("T", " ")}</td>
+                      <td>
+                        <span className={`pill ${it.status === "sent" ? "ok" : it.status === "overdue" || it.status.includes("review") ? "warn" : ""}`}>
+                          {it.status} {it.approved ? "• approved" : "• unapproved"}
+                        </span>
+                      </td>
+                      <td>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          {["queued", "overdue"].includes(it.status) && (
+                            <>
+                              <button
+                                className="btn"
+                                style={{ padding: "3px 7px", fontSize: 11 }}
+                                onClick={() => {
+                                  setEditingQueueId(it.id);
+                                  setEditingQueueSubject(it.subject);
+                                  setEditingQueueBody(it.body);
+                                }}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                className="btn primary"
+                                style={{ padding: "3px 7px", fontSize: 11 }}
+                                onClick={() => queueAction("/api/queue/approve", { id: it.id, approved: !it.approved })}
+                              >
+                                {it.approved ? "Unapprove" : "Approve"}
+                              </button>
+                            </>
+                          )}
+                          {it.status === "overdue" && (
+                            <button className="btn" style={{ padding: "3px 7px", fontSize: 11 }} onClick={() => queueAction("/api/queue/reschedule", { id: it.id })}>
+                              Reschedule
+                            </button>
+                          )}
+                          {["queued", "overdue", "ambiguous_review", "ooo_review"].includes(it.status) && (
+                            <>
+                              <button className="btn" style={{ padding: "3px 7px", fontSize: 11 }} onClick={() => queueAction("/api/queue/mark-replied", { email: it.email })}>
+                                Mark Replied
+                              </button>
+                              <button className="btn" style={{ padding: "3px 7px", fontSize: 11 }} onClick={() => queueAction("/api/queue/cancel", { id: it.id })}>
+                                Cancel
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "suppression" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="toolbar">
+              <input type="email" placeholder="Exact email to suppress..." value={newSuppressEmail} onChange={(e) => setNewSuppressEmail(e.target.value)} style={{ minWidth: 240 }} />
+              <input type="text" placeholder="Reason" value={newSuppressReason} onChange={(e) => setNewSuppressReason(e.target.value)} />
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  await queueAction("/api/suppression", { email: newSuppressEmail, reason: newSuppressReason });
+                  setNewSuppressEmail("");
+                }}
+              >
+                Add to Do-Not-Email
+              </button>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Email (Exact)</th>
+                    <th>Reason</th>
+                    <th>Source</th>
+                    <th>Added</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {suppressionList.map((s) => (
+                    <tr key={s.email}>
+                      <td>{s.email}</td>
+                      <td>{s.reason}</td>
+                      <td>{s.source}</td>
+                      <td>{(s.added_at || "").slice(0, 19)}</td>
+                      <td>
+                        <button className="btn" style={{ padding: "3px 8px", fontSize: 11 }} onClick={() => queueAction("/api/suppression/remove", { email: s.email })}>
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === "sent" && (
           <div className="table-wrap">
             <table>
               <thead>
@@ -832,17 +1135,174 @@ export default function App() {
                     <td>{r.business}</td>
                     <td>{r.email}</td>
                     <td>{r.subject}</td>
-                    <td>
-                      <span className={`pill ${r.status === "sent" ? "ok" : "bad"}`}>
-                        {r.status}
-                      </span>
-                    </td>
+                    <td><span className={`pill ${r.status === "sent" ? "ok" : "bad"}`}>{r.status}</span></td>
                     <td>{r.source_file}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+
+        {tab === "settings" && settings && (
+          <form className="card" onSubmit={saveSettingsForm} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <h3>Studio, Design & Sending Settings</h3>
+            {Boolean(config?.gmail_user?.trim()) &&
+              (settings.sender_email || "").trim().toLowerCase() !== config.gmail_user.trim().toLowerCase() && (
+                <div
+                  className="banner"
+                  style={{
+                    borderColor: "rgba(245, 158, 11, 0.6)",
+                    background: "rgba(245, 158, 11, 0.12)",
+                    color: "#fde68a",
+                  }}
+                >
+                  <strong>Sender mismatch warning:</strong> Sender / Reply-To email (
+                  <code>{settings.sender_email || "empty"}</code>) does not match configured Gmail user (
+                  <code>{config.gmail_user}</code>). Mismatched From and Reply-To addresses can hurt deliverability.
+                </div>
+              )}
+            {Number(settings.daily_cap) > 30 && (
+              <div
+                className="banner"
+                style={{
+                  borderColor: "rgba(245, 158, 11, 0.6)",
+                  background: "rgba(245, 158, 11, 0.12)",
+                  color: "#fde68a",
+                }}
+              >
+                <strong>High daily cap warning:</strong> Daily Send Cap is set to {settings.daily_cap} (above 30/day).
+                Sending more than 30 cold emails/day from a single inbox increases spam-filter and account risk.
+              </div>
+            )}
+            <div className="settings-grid">
+              <label className="field-group">
+                Sender Name
+                <input type="text" value={settings.sender_name || ""} onChange={(e) => setSettings({ ...settings, sender_name: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Company
+                <input type="text" value={settings.company || ""} onChange={(e) => setSettings({ ...settings, company: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Sender / Reply-To Email
+                <input type="email" value={settings.sender_email || ""} onChange={(e) => setSettings({ ...settings, sender_email: e.target.value })} />
+              </label>
+              <label className="field-group">
+                WhatsApp Number
+                <input type="text" value={settings.whatsapp_number || ""} onChange={(e) => setSettings({ ...settings, whatsapp_number: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Portfolio Link
+                <input type="text" value={settings.portfolio_link || ""} onChange={(e) => setSettings({ ...settings, portfolio_link: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Service Offered (1 phrase)
+                <input type="text" value={settings.service_offered || ""} onChange={(e) => setSettings({ ...settings, service_offered: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Optional Seasonal Line
+                <input type="text" value={settings.seasonal_line || ""} onChange={(e) => setSettings({ ...settings, seasonal_line: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Timezone
+                <input type="text" value={settings.timezone || "Asia/Kolkata"} onChange={(e) => setSettings({ ...settings, timezone: e.target.value })} />
+              </label>
+              <label className="field-group">
+                Send Start Hour (0–23)
+                <input type="number" min={0} max={23} value={settings.send_start_hour ?? 10} onChange={(e) => setSettings({ ...settings, send_start_hour: Number(e.target.value) })} />
+              </label>
+              <label className="field-group">
+                Send End Hour (1–24)
+                <input type="number" min={1} max={24} value={settings.send_end_hour ?? 18} onChange={(e) => setSettings({ ...settings, send_end_hour: Number(e.target.value) })} />
+              </label>
+              <label className="field-group">
+                Daily Send Cap
+                <input type="number" min={1} max={500} value={settings.daily_cap ?? 20} onChange={(e) => setSettings({ ...settings, daily_cap: Number(e.target.value) })} />
+              </label>
+              <label className="field-group">
+                Follow-up Delay (Days)
+                <input type="number" min={1} max={14} value={settings.followup_days ?? 3} onChange={(e) => setSettings({ ...settings, followup_days: Number(e.target.value) })} />
+              </label>
+            </div>
+
+            <div className="field-group">
+              Send Days
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 4 }}>
+                {WEEKDAYS.map((d) => (
+                  <label key={d.id} style={{ display: "flex", alignItems: "center", gap: 4, color: "var(--text)" }}>
+                    <input
+                      type="checkbox"
+                      checked={(settings.send_days || []).includes(d.id)}
+                      onChange={(e) => {
+                        const cur = new Set(settings.send_days || []);
+                        if (e.target.checked) cur.add(d.id);
+                        else cur.delete(d.id);
+                        setSettings({ ...settings, send_days: Array.from(cur).sort() });
+                      }}
+                    />
+                    {d.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+              {[
+                { key: "text", label: "Text Color" },
+                { key: "secondary", label: "Secondary Color" },
+                { key: "link", label: "Link Color" },
+                { key: "background", label: "Background" },
+              ].map((c) => (
+                <label key={c.key} className="field-group">
+                  {c.label}
+                  <input
+                    type="color"
+                    value={settings.colors?.[c.key] || "#1F2937"}
+                    onChange={(e) => setSettings({ ...settings, colors: { ...settings.colors, [c.key]: e.target.value } })}
+                  />
+                </label>
+              ))}
+            </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input type="checkbox" checked={Boolean(settings.show_logo)} onChange={(e) => setSettings({ ...settings, show_logo: e.target.checked })} />
+              Include logo in signature
+            </label>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={settings.include_links_in_signature !== false}
+                onChange={(e) => setSettings({ ...settings, include_links_in_signature: e.target.checked })}
+              />
+              Include WhatsApp &amp; Portfolio links in signature
+            </label>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={settings.include_opt_out_line !== false}
+                onChange={(e) => setSettings({ ...settings, include_opt_out_line: e.target.checked })}
+              />
+              Include opt-out line (&quot;Not for you? Reply &apos;no&apos;...&quot;)
+            </label>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, color: settings.live_sending_enabled ? "#fca5a5" : "#86efac", fontWeight: 600 }}>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.live_sending_enabled)}
+                onChange={(e) => setSettings({ ...settings, live_sending_enabled: e.target.checked })}
+              />
+              Enable Live Sending via Gmail SMTP (uncheck for Dry-Run Safe Mode)
+            </label>
+
+            <div>
+              <button type="submit" className="btn primary" disabled={Boolean(busy)}>
+                Save All Settings
+              </button>
+            </div>
+          </form>
         )}
       </main>
     </div>
