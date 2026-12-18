@@ -17,6 +17,8 @@ export default function OutreachHistory({
 }) {
   const [view, setView] = useState("scheduled");
   const items = queueData.items || [];
+  const todaySent = queueData?.sent_today ?? 0;
+  const dailyCap = queueData?.daily_cap ?? 20;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -41,11 +43,19 @@ export default function OutreachHistory({
               </button>
             </>
           ) : (
-            sentLog.length > 0 && (
-              <button className="btn danger" disabled={Boolean(busy)} onClick={() => onDeleteSentEntry({}, true)}>
-                Delete All Sent
-              </button>
-            )
+            <>
+              <span
+                className={`pill ${todaySent >= dailyCap ? "warn" : "ok"}`}
+                title="Total emails sent today against your daily limit"
+              >
+                Today Sent: {todaySent} / {dailyCap}
+              </span>
+              {sentLog.length > 0 && (
+                <button className="btn danger" disabled={Boolean(busy)} onClick={() => onDeleteSentEntry({}, true)}>
+                  Delete All Sent
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

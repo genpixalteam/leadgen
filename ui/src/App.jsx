@@ -305,9 +305,17 @@ export default function App() {
           })),
         }),
       });
+      const results = res.results || [];
+      const okCount = results.filter((r) => r.status !== "failed").length;
+      const failCount = results.length - okCount;
+      const firstErr = results.find((r) => r.status === "failed" && r.error)?.error || "";
       setNotice({
-        type: "success",
-        text: `${res.dry_run ? "[Test Mode] " : ""}Processed ${res.results?.length || 0} email(s).`,
+        type: failCount > 0 ? "error" : "success",
+        text: res.dry_run
+          ? `[Test Mode] Simulated ${okCount} email(s), failed ${failCount}.${firstErr ? ` (${firstErr})` : ""}`
+          : failCount > 0
+            ? `Sent ${okCount} email(s), failed ${failCount}.${firstErr ? ` (${firstErr})` : ""}`
+            : `Sent ${okCount} email(s).`,
       });
       await refreshAll(selectedFile);
     } catch (err) {
