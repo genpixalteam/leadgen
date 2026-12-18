@@ -142,11 +142,35 @@ CREATE TABLE IF NOT EXISTS rotation_state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sending_accounts (
+    email TEXT PRIMARY KEY,
+    account_type TEXT NOT NULL DEFAULT 'gmail_free',
+    smtp_host TEXT NOT NULL DEFAULT 'smtp.gmail.com',
+    daily_message_limit INTEGER NOT NULL DEFAULT 500,
+    daily_recipient_limit INTEGER NOT NULL DEFAULT 500,
+    restricted_until TEXT DEFAULT '',
+    restriction_reason TEXT DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS smtp_send_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_email TEXT NOT NULL,
+    message_id TEXT UNIQUE,
+    recipient_count INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'accepted',
+    smtp_code INTEGER,
+    error_text TEXT DEFAULT '',
+    sent_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_priority ON leads(outreach_priority, quality_score DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(outreach_status, contact_status);
 CREATE INDEX IF NOT EXISTS idx_lead_emails_email ON lead_emails(email);
 CREATE INDEX IF NOT EXISTS idx_sent_log_email ON sent_log(email);
 CREATE INDEX IF NOT EXISTS idx_queue_status ON outreach_queue(status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_smtp_events_sender_time ON smtp_send_events(sender_email, status, sent_at);
 """
 
 
@@ -1077,3 +1101,170 @@ def migrate_legacy_files(data_dir: Path | None = None, db_path: Path = DB_PATH) 
     finally:
         con.close()
     return migrated
+
+
+def upsert_sending_account(
+    email: str,
+    *,
+    account_type: str = "gmail_free",
+    smtp_host: str = "smtp.gmail.com",
+    daily_message_limit: int = 500,
+    daily_recipient_limit: int = 500,
+    is_active: bool = True,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        raise ValueError("Sending account email cannot be empty")
+    init_db(db_path)
+    now = _now_iso()
+    con = _connect(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO sending_accounts (
+                email, account_type, smtp_host, daily_message_limit,
+                daily_recipient_limit, restricted_until, restriction_reason,
+                is_active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, '', '', ?, ?)
+            ON CONFLICT(email) DO UPDATE SET
+                account_type = excluded.account_type,
+                smtp_host = excluded.smtp_host,
+                daily_message_limit = excluded.daily_message_limit,
+                daily_recipient_limit = excluded.daily_recipient_limit,
+                is_active = excluded.is_active,
+                updated_at = excluded.updated_at
+            """,
+            (
+                clean_email,
+                account_type,
+                smtp_host,
+                int(daily_message_limit),
+                int(daily_recipient_limit),
+                1 if is_active else 0,
+                now,
+            ),
+        )
+        con.commit()
+        row = con.execute("SELECT * FROM sending_accounts WHERE email = ?", (clean_email,)).fetchone()
+        return dict(row) if row else {}
+    finally:
+        con.close()
+
+
+def get_sending_account(email: str, *, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        row = con.execute("SELECT * FROM sending_accounts WHERE email = ?", (clean_email,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        con.close()
+
+
+def list_sending_accounts(*, db_path: Path = DB_PATH) -> list[dict[str, Any]]:
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        rows = con.execute("SELECT * FROM sending_accounts ORDER BY email ASC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def set_account_restriction(
+    email: str,
+    *,
+    restricted_until: str,
+    reason: str = "",
+    db_path: Path = DB_PATH,
+) -> None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return
+    init_db(db_path)
+    now = _now_iso()
+    con = _connect(db_path)
+    try:
+        con.execute(
+            """
+            UPDATE sending_accounts
+            SET restricted_until = ?, restriction_reason = ?, updated_at = ?
+            WHERE email = ?
+            """,
+            (restricted_until, reason, now, clean_email),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def record_smtp_send_event(
+    *,
+    sender_email: str,
+    message_id: str,
+    recipient_count: int = 1,
+    status: str = "accepted",
+    smtp_code: int | None = None,
+    error_text: str = "",
+    sent_at: str | None = None,
+    db_path: Path = DB_PATH,
+) -> bool:
+    """Insert an SMTP send event idempotently by message_id. Returns True if inserted."""
+    clean_sender = (sender_email or "").strip().lower()
+    if not clean_sender:
+        return False
+    init_db(db_path)
+    ts = sent_at or _now_iso()
+    con = _connect(db_path)
+    try:
+        cur = con.execute(
+            """
+            INSERT OR IGNORE INTO smtp_send_events (
+                sender_email, message_id, recipient_count, status,
+                smtp_code, error_text, sent_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                clean_sender,
+                message_id or None,
+                max(1, int(recipient_count)),
+                status,
+                smtp_code,
+                (error_text or "")[:500],
+                ts,
+            ),
+        )
+        con.commit()
+        return cur.rowcount > 0
+    finally:
+        con.close()
+
+
+def list_smtp_events_since(
+    sender_email: str,
+    since_iso: str,
+    *,
+    status: str = "accepted",
+    db_path: Path = DB_PATH,
+) -> list[dict[str, Any]]:
+    clean_sender = (sender_email or "").strip().lower()
+    if not clean_sender:
+        return []
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        rows = con.execute(
+            """
+            SELECT * FROM smtp_send_events
+            WHERE sender_email = ? AND status = ? AND sent_at >= ?
+            ORDER BY sent_at ASC
+            """,
+            (clean_sender, status, since_iso),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()

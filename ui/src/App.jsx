@@ -21,6 +21,7 @@ export default function App() {
   const [sentLog, setSentLog] = useState([]);
   const [queueData, setQueueData] = useState({ items: [], sent_today: 0, daily_cap: 20, overdue_count: 0 });
   const [suppressionList, setSuppressionList] = useState([]);
+  const [quotaData, setQuotaData] = useState({ accounts: [], presets: {} });
   const [analytics, setAnalytics] = useState(null);
 
   const [filterMode, setFilterMode] = useState("eligible");
@@ -95,7 +96,7 @@ export default function App() {
     setSelectedFile(target);
     const leadsPromise = target ? loadFileLeads(target) : Promise.resolve();
 
-    const [cfg, setRes, exp, rot, log, qRes, supRes] = await Promise.all([
+    const [cfg, setRes, exp, rot, log, qRes, supRes, quotaRes] = await Promise.all([
       apiJson("/api/config"),
       apiJson("/api/settings"),
       apiJson("/api/exports"),
@@ -103,6 +104,7 @@ export default function App() {
       apiJson("/api/sent-log"),
       apiJson("/api/queue"),
       apiJson("/api/suppression"),
+      apiJson("/api/quota"),
       leadsPromise,
     ]);
     setConfig(cfg);
@@ -112,6 +114,7 @@ export default function App() {
     setSentLog(log.rows || []);
     setQueueData(qRes);
     setSuppressionList(supRes.items || []);
+    setQuotaData(quotaRes || { accounts: [], presets: {} });
   }
 
   useEffect(() => {
@@ -506,6 +509,7 @@ export default function App() {
         settings={settings}
         config={config}
         queueData={queueData}
+        quotaData={quotaData}
         exportsList={exportsList}
         selectedFile={selectedFile}
         busy={busy}
@@ -556,6 +560,34 @@ export default function App() {
             )}
           </div>
         )}
+        {(quotaData.accounts || [])
+          .filter((a) => a.status !== "NORMAL")
+          .map((a) => (
+            <div
+              key={a.email}
+              className={`banner ${a.status === "EXHAUSTED" ? "error" : ""}`}
+              style={
+                a.status === "EXHAUSTED"
+                  ? undefined
+                  : {
+                      borderColor: "rgba(245, 158, 11, 0.55)",
+                      background: "rgba(245, 158, 11, 0.12)",
+                      color: "#fde68a",
+                    }
+              }
+            >
+              {a.status === "EXHAUSTED" ? (
+                <>
+                  <strong>Gmail quota exhausted ({a.email}):</strong> {a.total_sent}/{a.daily_limit} used (100%).
+                  Sending is paused for this account{a.next_slot_at ? ` until ${a.next_slot_at.slice(0, 19).replace("T", " ")} UTC` : ""}.
+                </>
+              ) : (
+                <>
+                  <strong>Gmail quota warning ({a.email}):</strong> {a.usage_pct}% used ({a.total_sent}/{a.daily_limit} in rolling 24h, {a.remaining} remaining).
+                </>
+              )}
+            </div>
+          ))}
         {notice && <div className={`banner ${notice.type}`}>{notice.text}</div>}
 
         {tab === "leads" && (
@@ -659,6 +691,11 @@ export default function App() {
             config={config}
             busy={busy}
             onSaveSettings={saveSettingsForm}
+            quotaData={quotaData}
+            onSaveQuotaAccount={async (payload) => {
+              await queueAction("/api/quota/account", payload);
+              setNotice({ type: "success", text: `Updated quota settings for ${payload.email}.` });
+            }}
             suppressionList={suppressionList}
             newSuppressEmail={newSuppressEmail}
             setNewSuppressEmail={setNewSuppressEmail}

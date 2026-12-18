@@ -30,6 +30,7 @@ from backend.pipeline import daily_leads  # noqa: E402
 from backend.outreach import email_composer  # noqa: E402
 from backend.storage import lead_store  # noqa: E402
 from backend.outreach import mailer  # noqa: E402
+from backend.outreach import quota_tracker  # noqa: E402
 from backend.outreach import reply_parser  # noqa: E402
 from backend.outreach import scheduler  # noqa: E402
 from backend.pipeline import scoring_v2  # noqa: E402
@@ -520,6 +521,20 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 _json_response(self, 200, {"items": suppression.list_suppressed()})
                 return
 
+            if parsed.path == "/api/quota":
+                env = mailer.load_env()
+                gmail_user = env.get("GMAIL_USER") or ""
+                smtp_host = env.get("SMTP_HOST") or "smtp.gmail.com"
+                accounts = quota_tracker.list_all_quotas(
+                    default_email=gmail_user, default_host=smtp_host
+                )
+                _json_response(
+                    self,
+                    200,
+                    {"accounts": accounts, "presets": quota_tracker.ACCOUNT_LIMIT_PRESETS},
+                )
+                return
+
             if parsed.path == "/api/generate/status":
                 with _GENERATE_LOCK:
                     snap = dict(_GENERATE_STATE)
@@ -848,6 +863,11 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 sender_name = str(cfg.get("sender_name") or env.get("SENDER_NAME") or "Your Name")
                 reply_to = str(cfg.get("sender_email") or env.get("REPLY_TO") or gmail_user)
                 smtp_host = env.get("SMTP_HOST") or "smtp.gmail.com"
+                if live_enabled and gmail_user:
+                    q_ok, q_reason, _ = quota_tracker.can_send(gmail_user, 1, smtp_host=smtp_host)
+                    if not q_ok:
+                        _json_response(self, 429, {"error": f"Gmail sending quota exhausted: {q_reason}"})
+                        return
                 try:
                     smtp_port = int(env.get("SMTP_PORT") or 465)
                 except (TypeError, ValueError):
@@ -1161,6 +1181,30 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                     lead_id, status, channel=channel, notes=notes
                 )
                 _json_response(self, 200, {"ok": True, "lead": updated})
+                return
+
+            if parsed.path == "/api/quota/account":
+                email = str(body.get("email") or "").strip().lower()
+                if not email or "@" not in email:
+                    _json_response(self, 400, {"error": "Valid email is required"})
+                    return
+                atype = str(body.get("account_type") or "gmail_free")
+                preset = quota_tracker.ACCOUNT_LIMIT_PRESETS.get(
+                    atype, quota_tracker.ACCOUNT_LIMIT_PRESETS["gmail_free"]
+                )
+                smtp_host = str(body.get("smtp_host") or "smtp.gmail.com").strip()
+                msg_limit = int(body.get("daily_message_limit") or preset["daily_message_limit"])
+                rcp_limit = int(body.get("daily_recipient_limit") or preset["daily_recipient_limit"])
+                lead_store.upsert_sending_account(
+                    email,
+                    account_type=atype,
+                    smtp_host=smtp_host,
+                    daily_message_limit=msg_limit,
+                    daily_recipient_limit=rcp_limit,
+                    is_active=bool(body.get("is_active", True)),
+                )
+                st = quota_tracker.get_account_quota_status(email, smtp_host=smtp_host)
+                _json_response(self, 200, {"ok": True, "account": st})
                 return
 
             if parsed.path == "/api/exports/delete":

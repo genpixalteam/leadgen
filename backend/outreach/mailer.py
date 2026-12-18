@@ -22,7 +22,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
 
-from backend.outreach import suppression
+from backend.outreach import quota_tracker, suppression
 from backend.outreach.email_composer import compose_email, rewrite_with_gemini
 from leadgen.quality import looks_like_chain
 from leadgen.templates import render_opener
@@ -558,6 +558,13 @@ def send_via_gmail(
     if dry_run:
         return msg_id
 
+    recipient_count = max(1, len([addr for addr in str(to_email or "").split(",") if addr.strip()]))
+    allowed, quota_reason, _ = quota_tracker.can_send(
+        gmail_user, recipient_count, smtp_host=smtp_host
+    )
+    if not allowed:
+        raise RuntimeError(f"QUOTA_EXHAUSTED: {quota_reason}")
+
     enc = smtp_encryption
     password = gmail_app_password.replace(" ", "")
     try:
@@ -573,13 +580,36 @@ def send_via_gmail(
                     smtp.ehlo()
                 smtp.login(gmail_user, password)
                 smtp.send_message(msg)
+        quota_tracker.record_send_result(
+            sender_email=gmail_user,
+            message_id=msg_id,
+            recipient_count=recipient_count,
+            accepted=True,
+            smtp_host=smtp_host,
+        )
     except smtplib.SMTPAuthenticationError as exc:
+        quota_tracker.record_send_result(
+            sender_email=gmail_user,
+            message_id=msg_id,
+            recipient_count=recipient_count,
+            accepted=False,
+            exc=exc,
+            smtp_host=smtp_host,
+        )
         print(
             f"[SMTP AUTH ERROR] user={gmail_user} host={smtp_host}:{smtp_port}: {exc}",
             file=sys.stderr,
         )
         raise
     except (smtplib.SMTPException, OSError) as exc:
+        quota_tracker.record_send_result(
+            sender_email=gmail_user,
+            message_id=msg_id,
+            recipient_count=recipient_count,
+            accepted=False,
+            exc=exc,
+            smtp_host=smtp_host,
+        )
         print(
             f"[SMTP ERROR] to={to_email} host={smtp_host}:{smtp_port}: {type(exc).__name__}: {exc}",
             file=sys.stderr,

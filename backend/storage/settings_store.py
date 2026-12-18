@@ -31,7 +31,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "company": "Genpixel",
     "sender_email": "",
     "whatsapp_number": "",
-    "portfolio_link": "https://genpixel-portfolio.netlify.app/",
+    "portfolio_link": "https://genpixelteam.in/",
     "service_offered": "a clean, mobile-friendly website",
     "seasonal_line": "",
     "show_logo": True,

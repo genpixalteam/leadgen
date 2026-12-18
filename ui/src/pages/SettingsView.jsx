@@ -16,6 +16,8 @@ export default function SettingsView({
   config,
   busy,
   onSaveSettings,
+  quotaData,
+  onSaveQuotaAccount,
   suppressionList,
   newSuppressEmail,
   setNewSuppressEmail,
@@ -24,6 +26,10 @@ export default function SettingsView({
   onQueueAction,
 }) {
   const [section, setSection] = useState("general");
+  const primaryAcc = quotaData?.accounts?.[0] || null;
+  const [accEmail, setAccEmail] = useState(primaryAcc?.email || config?.gmail_user || "");
+  const [accType, setAccType] = useState(primaryAcc?.account_type || "gmail_free");
+  const [accHost, setAccHost] = useState(primaryAcc?.smtp_host || "smtp.gmail.com");
 
   if (!settings) return null;
 
@@ -32,6 +38,9 @@ export default function SettingsView({
       <div className="seg-tabs" style={{ alignSelf: "flex-start" }}>
         <button className={`seg-tab ${section === "general" ? "active" : ""}`} onClick={() => setSection("general")}>
           Studio & Sending
+        </button>
+        <button className={`seg-tab ${section === "quota" ? "active" : ""}`} onClick={() => setSection("quota")}>
+          Gmail Quota ({(quotaData?.accounts || []).length})
         </button>
         <button className={`seg-tab ${section === "blocked" ? "active" : ""}`} onClick={() => setSection("blocked")}>
           Blocked Emails ({suppressionList.length})
@@ -117,6 +126,16 @@ export default function SettingsView({
           </div>
 
           <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="checkbox" checked={Boolean(settings.show_logo)} onChange={(e) => setSettings({ ...settings, show_logo: e.target.checked })} />
+            Include logo image in signature
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="checkbox" checked={settings.include_links_in_signature !== false} onChange={(e) => setSettings({ ...settings, include_links_in_signature: e.target.checked })} />
+            Include WhatsApp &amp; Portfolio links in signature
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input type="checkbox" checked={settings.include_opt_out_line !== false} onChange={(e) => setSettings({ ...settings, include_opt_out_line: e.target.checked })} />
             Include opt-out line (&quot;Not for you? Reply &apos;no&apos;...&quot;)
           </label>
@@ -130,6 +149,41 @@ export default function SettingsView({
             <button type="submit" className="btn primary" disabled={Boolean(busy)}>Save Settings</button>
           </div>
         </form>
+      ) : section === "quota" ? (
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <h3 style={{ margin: 0 }}>Gmail Account Type & Rolling 24h Quota</h3>
+          <div style={{ fontSize: 12, color: "var(--muted)" }}>
+            Google calculates limits over a rolling 24-hour window (not midnight reset). Choose your exact Google account type so the dashboard tracks accurate limits.
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+            <label className="field-group">
+              Gmail / Workspace Email
+              <input type="email" value={accEmail} onChange={(e) => setAccEmail(e.target.value)} placeholder="your.name@gmail.com" />
+            </label>
+            <label className="field-group">
+              Account Type
+              <select value={accType} onChange={(e) => setAccType(e.target.value)}>
+                {Object.entries(quotaData?.presets || {}).map(([k, p]) => (
+                  <option key={k} value={k}>{p.label} ({p.daily_message_limit}/24h)</option>
+                ))}
+              </select>
+            </label>
+            <label className="field-group">
+              SMTP Host
+              <input type="text" value={accHost} onChange={(e) => setAccHost(e.target.value)} />
+            </label>
+          </div>
+          <div>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={Boolean(busy) || !accEmail.trim()}
+              onClick={() => onSaveQuotaAccount({ email: accEmail.trim(), account_type: accType, smtp_host: accHost.trim() })}
+            >
+              Save Account Quota Profile
+            </button>
+          </div>
+        </div>
       ) : (
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <h3 style={{ margin: 0 }}>Blocked Emails (Do-Not-Email)</h3>
