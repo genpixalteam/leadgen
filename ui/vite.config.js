@@ -51,6 +51,19 @@ function leadgenApiPlugin() {
 export default defineConfig({
   plugins: [react(), leadgenApiPlugin()],
   server: {
+    host: true,
+    port: 5173,
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: true,
+        timeout: 600000,
+        proxyTimeout: 600000,
+      },
+    },
+  },
+  preview: {
+    host: true,
     port: 5173,
     proxy: {
       "/api": {

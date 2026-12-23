@@ -1373,11 +1373,26 @@ def load_settings_db(key: str = "studio_settings", *, db_path: Path = DB_PATH) -
     init_db(db_path)
     con = _connect(db_path)
     try:
-        row = con.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
-        if not row:
+        rows = con.execute("SELECT key, value_json FROM app_settings ORDER BY key ASC").fetchall()
+        if not rows:
             return None
-        data = json.loads(row[0])
-        return data if isinstance(data, dict) else None
+        if len(rows) == 1 and rows[0]["key"] == key:
+            legacy = json.loads(rows[0]["value_json"])
+            if isinstance(legacy, dict):
+                con.close()
+                save_settings_db(legacy, key=key, db_path=db_path)
+                return legacy
+            return None
+        out: dict[str, Any] = {}
+        for r in rows:
+            k = r["key"]
+            if k == key:
+                continue
+            try:
+                out[k] = json.loads(r["value_json"])
+            except Exception:
+                out[k] = r["value_json"]
+        return out or None
     except Exception:
         return None
     finally:
@@ -1387,19 +1402,21 @@ def load_settings_db(key: str = "studio_settings", *, db_path: Path = DB_PATH) -
 def save_settings_db(data: dict[str, Any], key: str = "studio_settings", *, db_path: Path = DB_PATH) -> None:
     init_db(db_path)
     now = _now_iso()
-    payload = json.dumps(data, ensure_ascii=False)
     con = _connect(db_path)
     try:
-        con.execute(
-            """
-            INSERT INTO app_settings (key, value_json, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET
-                value_json = excluded.value_json,
-                updated_at = excluded.updated_at
-            """,
-            (key, payload, now),
-        )
+        con.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+        for k, v in data.items():
+            payload = json.dumps(v, ensure_ascii=False)
+            con.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (str(k), payload, now),
+            )
         con.commit()
     finally:
         con.close()
