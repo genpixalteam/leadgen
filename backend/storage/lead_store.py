@@ -188,6 +188,16 @@ CREATE TABLE IF NOT EXISTS app_logs (
     details_json TEXT DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT DEFAULT '',
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'admin',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_cat_slug ON leads(category_slug);
 CREATE INDEX IF NOT EXISTS idx_leads_priority ON leads(outreach_priority, quality_score DESC);
@@ -1087,6 +1097,69 @@ def load_queue_db(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
         con.close()
 
 
+# ── Users (Auth) ──────────────────────────────────────────────────────────────
+
+
+def upsert_user(
+    *,
+    email: str,
+    password_hash: str,
+    name: str = "",
+    role: str = "admin",
+    is_active: bool = True,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    clean_email = (email or "").strip().lower()
+    if not clean_email or "@" not in clean_email:
+        raise ValueError("Valid email is required")
+    init_db(db_path)
+    now = _now_iso()
+    con = _connect(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO users (email, name, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(email) DO UPDATE SET
+                name = COALESCE(NULLIF(excluded.name, ''), users.name),
+                password_hash = excluded.password_hash,
+                role = excluded.role,
+                is_active = excluded.is_active
+            """,
+            (clean_email, (name or "").strip(), password_hash, role, 1 if is_active else 0, now),
+        )
+        con.commit()
+        row = con.execute(
+            "SELECT id, email, name, role, is_active, created_at FROM users WHERE email = ?",
+            (clean_email,),
+        ).fetchone()
+        return dict(row) if row else {}
+    finally:
+        con.close()
+
+
+def get_user_by_email(email: str, *, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        row = con.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        con.close()
+
+
+def count_users(*, db_path: Path = DB_PATH) -> int:
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        return int(con.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+    finally:
+        con.close()
+
+
 def save_queue_db(items: list[dict[str, Any]], db_path: Path = DB_PATH) -> None:
     init_db(db_path)
     now = _now_iso()
@@ -1623,5 +1696,68 @@ def list_app_logs(
                 d["details"] = {}
             out.append(d)
         return out
+    finally:
+        con.close()
+
+
+# ── Users (Auth) ──────────────────────────────────────────────────────────────
+
+
+def upsert_user(
+    *,
+    email: str,
+    password_hash: str,
+    name: str = "",
+    role: str = "admin",
+    is_active: bool = True,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    clean_email = (email or "").strip().lower()
+    if not clean_email or "@" not in clean_email:
+        raise ValueError("Valid email is required")
+    init_db(db_path)
+    now = _now_iso()
+    con = _connect(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO users (email, name, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(email) DO UPDATE SET
+                name = COALESCE(NULLIF(excluded.name, ''), users.name),
+                password_hash = excluded.password_hash,
+                role = excluded.role,
+                is_active = excluded.is_active
+            """,
+            (clean_email, (name or "").strip(), password_hash, role, 1 if is_active else 0, now),
+        )
+        con.commit()
+        row = con.execute(
+            "SELECT id, email, name, role, is_active, created_at FROM users WHERE email = ?",
+            (clean_email,),
+        ).fetchone()
+        return dict(row) if row else {}
+    finally:
+        con.close()
+
+
+def get_user_by_email(email: str, *, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        row = con.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        con.close()
+
+
+def count_users(*, db_path: Path = DB_PATH) -> int:
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        return int(con.execute("SELECT COUNT(*) FROM users").fetchone()[0])
     finally:
         con.close()

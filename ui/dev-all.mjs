@@ -15,6 +15,16 @@ const pythonExe = fs.existsSync(venvPython) ? venvPython : "python";
 const viteBin = path.join(__dirname, "node_modules", "vite", "bin", "vite.js");
 const isPreview = process.argv.includes("--preview");
 const isBackendOnly = process.argv.includes("--backend");
+const isSeed = process.argv.includes("--seed");
+
+if (isSeed) {
+  const extraArgs = process.argv.slice(2).filter((a) => a !== "--seed");
+  const proc = spawn(pythonExe, ["-m", "backend.storage.seed_user", ...extraArgs], {
+    cwd: rootDir,
+    stdio: "inherit",
+  });
+  proc.on("exit", (code) => process.exit(code ?? 0));
+}
 
 let apiProc = null;
 let viteProc = null;
@@ -76,29 +86,31 @@ function shutdown(exitCode = 0) {
 process.on("SIGINT", () => shutdown(0));
 process.on("SIGTERM", () => shutdown(0));
 
-if (!isPreview && !isBackendOnly) {
-  const watchTarget = fs.existsSync(backendDir) ? backendDir : rootDir;
-  const seenMtimes = new Map();
+if (!isSeed) {
+  if (!isPreview && !isBackendOnly) {
+    const watchTarget = fs.existsSync(backendDir) ? backendDir : rootDir;
+    const seenMtimes = new Map();
 
-  fs.watch(watchTarget, { recursive: true, persistent: true }, (_event, filename) => {
-    if (!filename || !filename.endsWith(".py") || filename.includes("__pycache__")) return;
-    const fullPath = path.join(watchTarget, filename);
-    let mtimeMs = 0;
-    try {
-      mtimeMs = fs.statSync(fullPath).mtimeMs;
-    } catch {
-      return;
-    }
-    if (seenMtimes.get(fullPath) === mtimeMs) return;
-    seenMtimes.set(fullPath, mtimeMs);
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      restartApi(`Detected change in ${filename}`);
-    }, 400);
-  });
-}
+    fs.watch(watchTarget, { recursive: true, persistent: true }, (_event, filename) => {
+      if (!filename || !filename.endsWith(".py") || filename.includes("__pycache__")) return;
+      const fullPath = path.join(watchTarget, filename);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.statSync(fullPath).mtimeMs;
+      } catch {
+        return;
+      }
+      if (seenMtimes.get(fullPath) === mtimeMs) return;
+      seenMtimes.set(fullPath, mtimeMs);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        restartApi(`Detected change in ${filename}`);
+      }, 400);
+    });
+  }
 
-startApi();
-if (!isBackendOnly) {
-  startVite();
+  startApi();
+  if (!isBackendOnly) {
+    startVite();
+  }
 }

@@ -177,6 +177,16 @@ CREATE TABLE IF NOT EXISTS app_logs (
     details_json TEXT DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT DEFAULT '',
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'admin',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_cat_slug ON leads(category_slug);
 CREATE INDEX IF NOT EXISTS idx_leads_priority ON leads(outreach_priority, quality_score DESC);

@@ -8,6 +8,7 @@
     "backend": "node dev-all.mjs --backend",
     "dev:all": "node dev-all.mjs",
     "start:all": "npm run build && node dev-all.mjs --preview",
+    "seed": "node dev-all.mjs --seed",
     "build": "vite build",
     "preview": "vite preview"
   },

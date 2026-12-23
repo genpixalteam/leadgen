@@ -1,5 +1,29 @@
+const TOKEN_KEY = "leadgen_auth_token";
+
+export function setAuthToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getAuthToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
 export async function apiJson(url, options) {
-  const res = await fetch(url, options);
+  const tok = getAuthToken();
+  const headers = { ...(options?.headers || {}) };
+  if (tok && !headers.Authorization) {
+    headers.Authorization = `Bearer ${tok}`;
+  }
+  const res = await fetch(url, { credentials: "include", ...(options || {}), headers });
   const rawText = await res.text();
   let data = null;
   if (rawText && rawText.trim()) {

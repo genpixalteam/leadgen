@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { apiJson, formatBatchName, getCategoryBucket } from "./services/api";
+import { apiJson, formatBatchName, getCategoryBucket, setAuthToken } from "./services/api";
 import Sidebar from "./components/Sidebar";
+import LoginScreen from "./components/LoginScreen";
 import GenerateModal from "./components/GenerateModal";
 import BulkReviewModal from "./components/BulkReviewModal";
 import LeadTable from "./components/LeadTable";
@@ -10,6 +11,7 @@ import AnalyticsView from "./pages/AnalyticsView";
 import SettingsView from "./pages/SettingsView";
 
 export default function App() {
+  const [authState, setAuthState] = useState({ checked: false, authenticated: false, user: null, needsSeed: false });
   const [tab, setTab] = useState("leads");
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [bulkModalMode, setBulkModalMode] = useState(null);
@@ -148,9 +150,35 @@ export default function App() {
   }
 
   useEffect(() => {
-    refreshAll().catch((err) => setNotice({ type: "error", text: err.message }));
-    loadAnalytics();
+    apiJson("/api/auth/me")
+      .then((res) => {
+        const authed = Boolean(res.authenticated);
+        setAuthState({
+          checked: true,
+          authenticated: authed,
+          user: res.user || null,
+          needsSeed: Boolean(res.needsSeed ?? res.needs_seed),
+        });
+        if (authed) {
+          refreshAll().catch((err) => setNotice({ type: "error", text: err.message }));
+          loadAnalytics();
+        }
+      })
+      .catch((err) => {
+        setAuthState({ checked: true, authenticated: false, user: null, needsSeed: false });
+        setNotice({ type: "error", text: err.message });
+      });
   }, []);
+
+  async function handleLogout() {
+    try {
+      await apiJson("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore
+    }
+    setAuthToken("");
+    setAuthState({ checked: true, authenticated: false, user: null, needsSeed: false });
+  }
 
   const categoryCounts = useMemo(() => {
     const countsMap = {};
@@ -886,6 +914,27 @@ export default function App() {
     ["queued", "overdue", "ambiguous_review", "ooo_review", "interrupted"].includes(i.status)
   ).length;
 
+  if (!authState.checked) {
+    return (
+      <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg)", color: "var(--muted)", gap: 10 }}>
+        <span className="spinner" />
+        <span>Checking session...</span>
+      </div>
+    );
+  }
+
+  if (!authState.authenticated) {
+    return (
+      <LoginScreen
+        onLoginSuccess={(user) => {
+          setAuthState({ checked: true, authenticated: true, user, needsSeed: false });
+          refreshAll().catch((err) => setNotice({ type: "error", text: err.message }));
+          loadAnalytics();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="layout">
       <Sidebar
@@ -920,14 +969,69 @@ export default function App() {
               Settings
             </button>
           </div>
-          <div className="stats" style={{ fontSize: 12 }}>
-            <span>
-              {categoryFilter ? (
-                <>Category: <strong>{categoryFilter.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())} Leads</strong></>
-              ) : (
-                <>Showing <strong>All Leads</strong> (newest first)</>
-              )}
-            </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <div className="stats" style={{ fontSize: 12 }}>
+              <span>
+                {categoryFilter ? (
+                  <>Category: <strong>{categoryFilter.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())} Leads</strong></>
+                ) : (
+                  <>Showing <strong>All Leads</strong> (newest first)</>
+                )}
+              </span>
+            </div>
+            {authState.user && (
+              <>
+                <div style={{ width: 1, height: 20, background: "var(--border)" }} />
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "4px 10px 4px 6px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: "var(--panel)",
+                  }}
+                  title={authState.user.email}
+                >
+                  <span
+                    style={{
+                      width: 22,
+                      height: 22,
+                      borderRadius: 6,
+                      background: "rgba(79, 140, 255, 0.22)",
+                      color: "#93c5fd",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      fontSize: 11,
+                      fontWeight: 700,
+                    }}
+                  >
+                    {(authState.user.name || authState.user.email || "A").slice(0, 1).toUpperCase()}
+                  </span>
+                  <span style={{ fontSize: 12.5, fontWeight: 500 }}>
+                    {authState.user.name || authState.user.email}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{
+                    padding: "6px 12px",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    borderRadius: 8,
+                    background: "#dc2626",
+                    borderColor: "#ef4444",
+                    color: "#ffffff",
+                  }}
+                  onClick={handleLogout}
+                >
+                  Sign Out
+                </button>
+              </>
+            )}
           </div>
         </div>
 
