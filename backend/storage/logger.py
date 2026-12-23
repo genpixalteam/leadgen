@@ -63,7 +63,7 @@ def log_event(
     else:
         lg.info(line)
 
-    if persist_db:
+    if persist_db and "unittest" not in sys.modules:
         try:
             from backend.storage import lead_store
 

@@ -470,7 +470,15 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/sent-log":
-                _json_response(self, 200, {"rows": lead_store.list_sent_log()})
+                qs = parse_qs(parsed.query)
+                if "page" in qs:
+                    res = lead_store.list_sent_log_paged(
+                        page=int((qs.get("page") or ["1"])[0] or 1),
+                        page_size=int((qs.get("page_size") or ["25"])[0] or 25),
+                    )
+                    _json_response(self, 200, res)
+                else:
+                    _json_response(self, 200, {"rows": lead_store.list_sent_log()})
                 return
 
             if parsed.path == "/api/settings":
@@ -478,17 +486,31 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/queue":
+                qs = parse_qs(parsed.query)
                 cfg = settings_store.load_settings()
                 items = scheduler.load_queue()
                 sent_today = scheduler.count_sent_today(
                     items, cfg, sent_log_path=mailer.SENT_LOG_PATH
                 )
                 overdue_count = sum(1 for it in items if it.get("status") == "overdue")
+                total_items = len(items)
+                if "page" in qs:
+                    pg = max(1, int((qs.get("page") or ["1"])[0] or 1))
+                    sz = max(1, min(200, int((qs.get("page_size") or ["25"])[0] or 25)))
+                    offset = (pg - 1) * sz
+                    out_items = items[offset : offset + sz]
+                else:
+                    pg = 1
+                    sz = total_items or 25
+                    out_items = items
                 _json_response(
                     self,
                     200,
                     {
-                        "items": items,
+                        "items": out_items,
+                        "total": total_items,
+                        "page": pg,
+                        "page_size": sz,
                         "sent_today": sent_today,
                         "daily_cap": cfg.get("daily_cap", 20),
                         "overdue_count": overdue_count,
@@ -560,12 +582,23 @@ class LeadgenHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/logs":
                 qs = parse_qs(parsed.query)
-                rows = lead_store.list_app_logs(
-                    module=(qs.get("module") or [""])[0],
-                    level=(qs.get("level") or [""])[0],
-                    limit=int((qs.get("limit") or ["200"])[0] or 200),
-                )
-                _json_response(self, 200, {"logs": rows})
+                mod = (qs.get("module") or [""])[0]
+                lvl = (qs.get("level") or [""])[0]
+                if "page" in qs:
+                    res = lead_store.list_app_logs_paged(
+                        module=mod,
+                        level=lvl,
+                        page=int((qs.get("page") or ["1"])[0] or 1),
+                        page_size=int((qs.get("page_size") or ["25"])[0] or 25),
+                    )
+                    _json_response(self, 200, res)
+                else:
+                    rows = lead_store.list_app_logs(
+                        module=mod,
+                        level=lvl,
+                        limit=int((qs.get("limit") or ["200"])[0] or 200),
+                    )
+                    _json_response(self, 200, {"logs": rows})
                 return
 
             if parsed.path in ("/api/leads/export.xlsx", "/api/leads/export.csv"):

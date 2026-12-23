@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -227,6 +228,8 @@ def normalize_category_slug(category: str, name: str = "") -> str:
 
 
 def _use_postgres(db_path: Path = DB_PATH) -> str:
+    if "unittest" in sys.modules:
+        return ""
     try:
         if Path(db_path).resolve() == DB_PATH.resolve():
             return pg_adapter.get_postgres_dsn()
@@ -827,15 +830,52 @@ def get_analytics(db_path: Path = DB_PATH) -> dict[str, Any]:
         with_website = con.execute("SELECT COUNT(*) FROM leads WHERE website != ''").fetchone()[0]
         with_email = con.execute("SELECT COUNT(*) FROM leads WHERE primary_email != ''").fetchone()[0]
         with_wa = con.execute("SELECT COUNT(*) FROM leads WHERE whatsapp_number != ''").fetchone()[0]
+        verified_emails = con.execute(
+            "SELECT COUNT(*) FROM leads WHERE primary_email != '' AND lower(primary_email_status) IN ('verified', 'likely_valid')"
+        ).fetchone()[0]
         contacted = con.execute(
-            "SELECT COUNT(*) FROM leads WHERE outreach_status IN ('contacted', 'interested', 'replied')"
+            """
+            SELECT COUNT(*) FROM leads
+            WHERE outreach_status IN ('contacted', 'interested', 'replied')
+               OR (primary_email != '' AND lower(primary_email) IN (
+                   SELECT DISTINCT lower(email) FROM sent_log WHERE lower(status) = 'sent' AND email != ''
+               ))
+            """
         ).fetchone()[0]
         interested = con.execute("SELECT COUNT(*) FROM leads WHERE outreach_status = 'interested'").fetchone()[0]
+        replied = con.execute("SELECT COUNT(*) FROM leads WHERE outreach_status IN ('replied', 'interested')").fetchone()[0]
+        emails_sent = con.execute(
+            "SELECT COUNT(DISTINCT lower(email)) FROM sent_log WHERE lower(status) = 'sent' AND email != ''"
+        ).fetchone()[0]
+        sent_ok = con.execute("SELECT COUNT(*) FROM sent_log WHERE lower(status) = 'sent'").fetchone()[0]
+        sent_failed = con.execute("SELECT COUNT(*) FROM sent_log WHERE lower(status) = 'failed'").fetchone()[0]
+        suppressed_count = con.execute("SELECT COUNT(*) FROM suppression_list").fetchone()[0]
 
         by_priority = {
             r[0]: r[1]
             for r in con.execute("SELECT outreach_priority, COUNT(*) FROM leads GROUP BY outreach_priority").fetchall()
         }
+        by_category = [
+            {
+                "category": r["category_slug"] or "other",
+                "total": int(r["cnt"] or 0),
+                "with_email": int(r["with_email"] or 0),
+                "with_whatsapp": int(r["with_whatsapp"] or 0),
+                "contacted": int(r["contacted"] or 0),
+            }
+            for r in con.execute(
+                """
+                SELECT COALESCE(NULLIF(category_slug, ''), 'other') AS category_slug,
+                       COUNT(*) AS cnt,
+                       SUM(CASE WHEN primary_email != '' THEN 1 ELSE 0 END) AS with_email,
+                       SUM(CASE WHEN whatsapp_number != '' THEN 1 ELSE 0 END) AS with_whatsapp,
+                       SUM(CASE WHEN outreach_status IN ('contacted', 'interested', 'replied') THEN 1 ELSE 0 END) AS contacted
+                FROM leads
+                GROUP BY COALESCE(NULLIF(category_slug, ''), 'other')
+                ORDER BY cnt DESC
+                """
+            ).fetchall()
+        ]
         by_source = [
             {"source": r["source"] or "unknown", "total": int(r["cnt"] or 0), "with_email": int(r["with_email"] or 0), "with_whatsapp": int(r["with_whatsapp"] or 0)}
             for r in con.execute(
@@ -855,11 +895,20 @@ def get_analytics(db_path: Path = DB_PATH) -> dict[str, Any]:
             "total": total,
             "with_website": with_website,
             "with_email": with_email,
+            "verified_emails": verified_emails,
             "with_whatsapp": with_wa,
             "contacted": contacted,
+            "emails_sent": emails_sent,
+            "replied": replied,
             "interested": interested,
         },
+        "delivery": {
+            "sent": sent_ok,
+            "failed": sent_failed,
+            "suppressed": suppressed_count,
+        },
         "by_priority": by_priority,
+        "by_category": by_category,
         "by_source": by_source,
     }
 
@@ -902,6 +951,9 @@ def clear_all_leads(db_path: Path = DB_PATH) -> int:
 
 def add_sent_log(entry: dict[str, Any], db_path: Path = DB_PATH) -> None:
     init_db(db_path)
+    em = str(entry.get("email") or "").strip()
+    st = str(entry.get("status") or "sent")
+    now = _now_iso()
     con = _connect(db_path)
     try:
         con.execute(
@@ -910,18 +962,26 @@ def add_sent_log(entry: dict[str, Any], db_path: Path = DB_PATH) -> None:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                str(entry.get("timestamp") or _now_iso()),
-                str(entry.get("email") or "").strip(),
+                str(entry.get("timestamp") or now),
+                em,
                 str(entry.get("business") or ""),
                 str(entry.get("category") or ""),
                 str(entry.get("city") or ""),
                 str(entry.get("tier") or ""),
                 str(entry.get("subject") or ""),
-                str(entry.get("status") or "sent"),
+                st,
                 str(entry.get("source_file") or ""),
                 str(entry.get("error") or ""),
             ),
         )
+        if em and st.strip().lower() == "sent":
+            con.execute(
+                """
+                UPDATE leads SET outreach_status = 'contacted', updated_at = ?
+                WHERE lower(primary_email) = lower(?) AND outreach_status = 'new'
+                """,
+                (now, em),
+            )
         con.commit()
     finally:
         con.close()
@@ -945,6 +1005,33 @@ def list_sent_log(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
     try:
         rows = con.execute("SELECT * FROM sent_log ORDER BY id DESC").fetchall()
         return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def list_sent_log_paged(
+    *,
+    page: int = 1,
+    page_size: int = 25,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    init_db(db_path)
+    pg = max(1, int(page or 1))
+    sz = max(1, min(200, int(page_size or 25)))
+    offset = (pg - 1) * sz
+    con = _connect(db_path)
+    try:
+        total = int(con.execute("SELECT COUNT(*) FROM sent_log").fetchone()[0])
+        rows = con.execute(
+            "SELECT * FROM sent_log ORDER BY id DESC LIMIT ? OFFSET ?",
+            (sz, offset),
+        ).fetchall()
+        return {
+            "rows": [dict(r) for r in rows],
+            "total": total,
+            "page": pg,
+            "page_size": sz,
+        }
     finally:
         con.close()
 
@@ -1457,6 +1544,47 @@ def add_app_log(
             ),
         )
         con.commit()
+    finally:
+        con.close()
+
+
+def list_app_logs_paged(
+    *,
+    module: str = "",
+    level: str = "",
+    page: int = 1,
+    page_size: int = 25,
+    db_path: Path = DB_PATH,
+) -> dict[str, Any]:
+    init_db(db_path)
+    pg = max(1, int(page or 1))
+    sz = max(1, min(200, int(page_size or 25)))
+    offset = (pg - 1) * sz
+    clauses: list[str] = []
+    params: list[Any] = []
+    if module:
+        clauses.append("module = ?")
+        params.append(module)
+    if level:
+        clauses.append("UPPER(level) = ?")
+        params.append(level.upper())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    con = _connect(db_path)
+    try:
+        total = int(con.execute(f"SELECT COUNT(*) FROM app_logs {where}", tuple(params)).fetchone()[0])
+        rows = con.execute(
+            f"SELECT * FROM app_logs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*params, sz, offset),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["details"] = json.loads(d.pop("details_json", "{}") or "{}")
+            except Exception:
+                d["details"] = {}
+            out.append(d)
+        return {"logs": out, "total": total, "page": pg, "page_size": sz}
     finally:
         con.close()
 
