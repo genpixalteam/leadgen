@@ -7,6 +7,7 @@ without fabricating addresses.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
 import json
 import re
@@ -16,7 +17,15 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 
-from backend.pipeline.india_utils import belongs_to_business_india, normalize_indian_phone
+from backend.pipeline.india_utils import (
+    belongs_to_business_india,
+    email_domain,
+    is_blocked_tld,
+    is_freemail_domain,
+    normalize_indian_phone,
+    reg_domain,
+    site_domain,
+)
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -106,6 +115,9 @@ _CANDIDATE_PATHS = (
     "reach-us",
     "enquiry",
     "team",
+    "privacy",
+    "privacy-policy",
+    "terms",
     "contact.html",
     "about.html",
 )
@@ -248,15 +260,20 @@ def extract_emails_from_html(raw_html: str, website: str = "") -> list[str]:
         if not m:
             continue
         email = m.group(0).lower()
-        if email in seen or _is_junk_email(email):
-            continue
-        ok, _ = belongs_to_business_india(email, website)
-        if not ok:
+        if email in seen or _is_junk_email(email) or is_blocked_tld(email):
             continue
         seen.add(email)
         found.append(email)
 
-    return sorted(found, key=_email_rank)
+    site_dom = site_domain(website)
+
+    def _rank_key(em: str) -> tuple[int, int, int, str]:
+        dom = reg_domain(email_domain(em))
+        domain_match = 0 if (site_dom and dom == site_dom) else (1 if is_freemail_domain(em) else 2)
+        pref_idx, length, low = _email_rank(em)
+        return (domain_match, pref_idx, length, low)
+
+    return sorted(found, key=_rank_key)
 
 
 def extract_whatsapp_links(raw_html: str) -> list[str]:
@@ -421,17 +438,28 @@ def _fetch_html(url: str, timeout: int = 8) -> tuple[str, str, int | None]:
     return "", "", None
 
 
-def _verify_mx_status(email: str) -> tuple[str, str]:
+def _verify_mx_status(email: str, website: str = "", *, do_smtp: bool = False) -> tuple[str, str]:
+    """Classify email as verified, likely_valid, unverified, or invalid."""
+    if _is_junk_email(email) or is_blocked_tld(email):
+        return "invalid", "junk or blocked TLD"
     try:
         from leadgen.deliverability import verify_email
 
-        v = verify_email(email, do_smtp=False)
-        if v.status == "deliverable":
-            return "verified", v.reason
+        v = verify_email(email, do_smtp=do_smtp)
         if v.status in ("invalid", "undeliverable"):
             return "invalid", v.reason
+        if v.status == "deliverable":
+            if do_smtp:
+                return "verified", v.reason
+            site_dom = site_domain(website)
+            em_dom = reg_domain(email_domain(email))
+            if site_dom and em_dom == site_dom:
+                return "likely_valid", f"MX valid & matches {site_dom}"
+            if not is_freemail_domain(email):
+                return "likely_valid", "MX valid business domain"
+            return "unverified", "MX valid (freemail / unconfirmed mailbox)"
         if v.status == "risky":
-            return "risky", v.reason
+            return "unverified", v.reason
         return "unverified", v.reason
     except Exception:
         return "unverified", "mx check skipped"
@@ -470,20 +498,20 @@ def enrich_lead_contacts(
     }
 
     if existing_email:
-        ok, _ = belongs_to_business_india(existing_email, website)
-        if ok and not _is_junk_email(existing_email):
-            st, reason = _verify_mx_status(existing_email) if verify_mx else ("unverified", "")
-            seen_emails.add(existing_email)
-            discovered_emails.append(
-                {
-                    "email": existing_email,
-                    "source_url": lead.get("email_source_url") or lead.get("source_url") or website,
-                    "discovered_at": now_iso,
-                    "verification_status": st,
-                    "verification_reason": reason,
-                    "is_primary": True,
-                }
-            )
+        if not _is_junk_email(existing_email) and not is_blocked_tld(existing_email):
+            st, reason = _verify_mx_status(existing_email, website) if verify_mx else ("unverified", "")
+            if st != "invalid":
+                seen_emails.add(existing_email)
+                discovered_emails.append(
+                    {
+                        "email": existing_email,
+                        "source_url": lead.get("email_source_url") or lead.get("source_url") or website,
+                        "discovered_at": now_iso,
+                        "verification_status": st,
+                        "verification_reason": reason,
+                        "is_primary": True,
+                    }
+                )
 
     if website:
         home_html, final_url, load_ms = _fetch_html(website, timeout=timeout)
@@ -502,7 +530,7 @@ def enrich_lead_contacts(
                 for em in extract_emails_from_html(page_html, website):
                     if em not in seen_emails:
                         seen_emails.add(em)
-                        st, reason = _verify_mx_status(em) if verify_mx else ("unverified", "")
+                        st, reason = _verify_mx_status(em, website) if verify_mx else ("unverified", "")
                         if st != "invalid":
                             discovered_emails.append(
                                 {
@@ -525,7 +553,7 @@ def enrich_lead_contacts(
                         tel_phones.append(ph)
 
     # Sort emails by verification quality + business prefix rank
-    status_order = {"verified": 0, "unverified": 1, "risky": 2, "invalid": 3}
+    status_order = {"verified": 0, "likely_valid": 1, "unverified": 2, "invalid": 3}
     discovered_emails.sort(
         key=lambda item: (status_order.get(item["verification_status"], 9), _email_rank(item["email"]))
     )
@@ -541,7 +569,7 @@ def enrich_lead_contacts(
     if primary_email:
         contact_status = {
             "verified": "EMAIL_VERIFIED",
-            "risky": "EMAIL_RISKY",
+            "likely_valid": "EMAIL_LIKELY_VALID",
             "unverified": "EMAIL_UNVERIFIED",
         }.get(primary_status, "EMAIL_UNVERIFIED")
     elif whatsapp_links or phone_info["e164"]:
@@ -561,3 +589,37 @@ def enrich_lead_contacts(
         "contact_status": contact_status,
         "enriched_at": now_iso,
     }
+
+
+def enrich_leads_batch(
+    leads: list[dict],
+    *,
+    max_workers: int = 8,
+    timeout: int = 8,
+    max_pages: int = 6,
+    verify_mx: bool = True,
+) -> list[tuple[dict, dict]]:
+    """Enrich multiple leads concurrently, returning list of (lead, enrich_result)."""
+    if not leads:
+        return []
+    workers = max(1, min(int(max_workers), len(leads)))
+    results: list[tuple[dict, dict]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fut_map = {
+            pool.submit(
+                enrich_lead_contacts,
+                lead,
+                timeout=timeout,
+                max_pages=max_pages,
+                verify_mx=verify_mx,
+            ): lead
+            for lead in leads
+        }
+        for fut in as_completed(fut_map):
+            lead = fut_map[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                res = {"emails": [], "primary_email": "", "primary_email_status": "", "contact_status": "EMAIL_NOT_FOUND", "audit_signals": {}, "whatsapp_links": [], "tel_phones": [], "pages_checked": 0}
+            results.append((lead, res))
+    return results

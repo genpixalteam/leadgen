@@ -3,4 +3,5 @@ certifi>=2026.11.20
 dnspython>=2.9.2
 duckdb>=2.0.1
 openpyxl>=3.1.5
+psycopg[binary]>=3.2.0
 requests>=2.34.2

@@ -83,11 +83,18 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _is_default_settings_path(settings_path: Path) -> bool:
+    try:
+        return Path(settings_path).resolve() == SETTINGS_PATH.resolve()
+    except Exception:
+        return False
+
+
 def load_settings(
     settings_path: Path = SETTINGS_PATH,
     env_path: Path = ENV_PATH,
 ) -> dict[str, Any]:
-    """Load settings from defaults -> .env fallbacks -> data/settings.json."""
+    """Load settings from defaults -> .env fallbacks -> PostgreSQL (or data/settings.json)."""
     env = load_env_values(env_path)
     cfg = deepcopy(DEFAULT_SETTINGS)
 
@@ -104,19 +111,37 @@ def load_settings(
     if (env.get("SIGNATURE_LOGO_MODE") or "").strip().lower() == "none":
         cfg["show_logo"] = False
 
-    if settings_path.exists():
+    saved: dict[str, Any] | None = None
+    if _is_default_settings_path(settings_path):
+        from backend.storage import lead_store, pg_adapter
+
+        if pg_adapter.is_postgres_configured():
+            try:
+                saved = lead_store.load_settings_db()
+                if saved is None and settings_path.exists():
+                    raw = json.loads(settings_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        saved = raw
+                        lead_store.save_settings_db(saved)
+            except Exception:
+                saved = None
+
+    if saved is None and settings_path.exists():
         try:
-            saved = json.loads(settings_path.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                cfg = _deep_merge(cfg, saved)
-                env_gmail = (env.get("GMAIL_USER") or "").strip()
-                env_reply = (env.get("REPLY_TO") or env_gmail).strip()
-                if env_gmail and env_reply and not bool(saved.get("allow_reply_to_override", False)):
-                    saved_email = str(saved.get("sender_email") or "").strip()
-                    if saved_email.lower() != env_reply.lower():
-                        cfg["sender_email"] = env_reply
+            raw = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                saved = raw
         except json.JSONDecodeError:
             pass
+
+    if isinstance(saved, dict):
+        cfg = _deep_merge(cfg, saved)
+        env_gmail = (env.get("GMAIL_USER") or "").strip()
+        env_reply = (env.get("REPLY_TO") or env_gmail).strip()
+        if env_gmail and env_reply and not bool(saved.get("allow_reply_to_override", False)):
+            saved_email = str(saved.get("sender_email") or "").strip()
+            if saved_email.lower() != env_reply.lower():
+                cfg["sender_email"] = env_reply
 
     return cfg
 
@@ -148,6 +173,13 @@ def save_settings(
         merged["send_days"] = sorted({int(d) for d in raw_days if 0 <= int(d) <= 6})
     if not merged.get("send_days"):
         merged["send_days"] = [0, 1, 2, 3, 4, 5]
+
+    if _is_default_settings_path(settings_path):
+        from backend.storage import lead_store, pg_adapter
+
+        if pg_adapter.is_postgres_configured():
+            lead_store.save_settings_db(merged)
+            return merged
 
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")

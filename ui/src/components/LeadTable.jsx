@@ -1,6 +1,6 @@
 import React, { useEffect } from "react";
 import { formatCategoryLabel, formatIndustryLabel } from "../services/api";
-import { LeadStatusPill, ScorePill } from "./StatusPill";
+import { EmailVerifyPill, LeadStatusPill, ScorePill } from "./StatusPill";
 
 export default function LeadTable({
   leads,
@@ -24,6 +24,9 @@ export default function LeadTable({
   draftsByIndex,
   onSelectLead,
   onOpenGenerate,
+  onEnrichBatch,
+  onBulkSend,
+  onBulkQueue,
 }) {
   useEffect(() => {
     function handleKey(e) {
@@ -42,49 +45,7 @@ export default function LeadTable({
       }
     }
     window.addEventListener("keydown", handleKey);
-    async function downloadFiltered(kind) {
-    const filterSlugMap = {
-      eligible: "email_ready",
-      has_email: "has_email",
-      verified_email: "verified_email",
-      email_and_whatsapp: "email_and_whatsapp",
-      has_whatsapp: "whatsapp_available",
-      no_email: "no_email",
-      high_quality: "high_fit_70plus",
-      needs_review: "needs_check",
-      excluded: "excluded",
-      sent: "already_sent",
-      all: "all",
-    };
-    const parts = [
-      selectedFile === "__all__" ? "all_leads" : (selectedFile || "leads").replace(/\.xlsx$/i, ""),
-      filterSlugMap[filterMode] || filterMode || "all",
-    ];
-    if (categoryFilter) parts.push(categoryFilter.replace(/[^a-z0-9]+/gi, "_"));
-    if (outreachStatusFilter) parts.push(outreachStatusFilter);
-    if (search.trim()) parts.push("search");
-    parts.push(new Date().toISOString().slice(0, 10));
-
-    const stem = parts.filter(Boolean).join("_").toLowerCase();
-    const dlName = `${stem}.${kind}`;
-    const res = await fetch("/api/exports/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, name: stem, leads }),
-    });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = dlName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  return () => window.removeEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
   }, [leads, activeIndex, onSelectLead]);
 
   async function downloadFiltered(kind) {
@@ -140,23 +101,23 @@ export default function LeadTable({
             onChange={(e) => setSearch(e.target.value)}
             style={{ flex: 1, minWidth: 160 }}
           />
-          <select value={filterMode} onChange={(e) => setFilterMode(e.target.value)} style={{ minWidth: 180 }}>
-            <option value="eligible">Email Ready ({counts?.eligible ?? 0})</option>
-            <option value="has_email">Has Email ({counts?.has_email ?? 0})</option>
-            <option value="verified_email">Verified Email ({counts?.verified_email ?? 0})</option>
+          <select value={filterMode} onChange={(e) => setFilterMode(e.target.value)} style={{ minWidth: 195 }}>
+            <option value="eligible">Ready to Email ({counts?.eligible ?? 0})</option>
+            <option value="verified_email">Verified &amp; Likely Valid ({counts?.verified_email ?? 0})</option>
+            <option value="has_email">Has Any Email ({counts?.has_email ?? 0})</option>
+            <option value="no_email">Needs Email Found ({counts?.no_email ?? 0})</option>
             <option value="email_and_whatsapp">Email + WhatsApp ({counts?.email_and_whatsapp ?? 0})</option>
-            <option value="has_whatsapp">WhatsApp Available ({counts?.has_whatsapp ?? 0})</option>
-            <option value="no_email">No Email Found ({counts?.no_email ?? 0})</option>
-            <option value="high_quality">High Fit 70+ ({counts?.high_quality ?? 0})</option>
+            <option value="has_whatsapp">Has WhatsApp ({counts?.has_whatsapp ?? 0})</option>
+            <option value="high_quality">High Business Fit 70+ ({counts?.high_quality ?? 0})</option>
             <option value="needs_review">Needs Check ({counts?.needs_review ?? 0})</option>
-            <option value="excluded">Skipped / Excluded</option>
             <option value="sent">Already Sent</option>
-            <option value="all">All Leads ({counts?.total ?? 0})</option>
+            <option value="excluded">Skipped / Excluded</option>
+            <option value="all">All Businesses ({counts?.total ?? 0})</option>
           </select>
-          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} style={{ maxWidth: 165 }}>
+          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} style={{ maxWidth: 185 }}>
             <option value="">All Categories</option>
             {availableCategories.map((c) => (
-              <option key={c} value={c}>{formatIndustryLabel(c)}</option>
+              <option key={c} value={c}>{formatCategoryLabel(c)} Leads</option>
             ))}
           </select>
           <select value={outreachStatusFilter} onChange={(e) => setOutreachStatusFilter(e.target.value)} style={{ maxWidth: 130 }}>
@@ -185,6 +146,24 @@ export default function LeadTable({
                 Clear ({checkedIndices.size})
               </button>
             )}
+            {onEnrichBatch && (counts?.no_email ?? 0) > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={Boolean(busy)}
+                title="Visit business websites to find missing email addresses and WhatsApp numbers"
+                onClick={() => {
+                  const targets = leads
+                    .filter((l) => !l.email && l.website && l.lead_id)
+                    .slice(0, 50)
+                    .map((l) => l.lead_id);
+                  onEnrichBatch(targets);
+                }}
+              >
+                Find Missing Emails
+              </button>
+            )}
             {leads.length > 0 && (
               <>
                 <button type="button" className="btn ghost" style={{ padding: "4px 8px", fontSize: 12 }} onClick={() => downloadFiltered("xlsx")}>
@@ -201,6 +180,22 @@ export default function LeadTable({
           </span>
         </div>
       </div>
+
+      {checkedIndices.size > 0 && (
+        <div className="bulk-bar">
+          <div style={{ fontSize: 13 }}>
+            <strong>{checkedIndices.size}</strong> lead{checkedIndices.size === 1 ? "" : "s"} selected
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <button type="button" className="btn" disabled={Boolean(busy)} onClick={onBulkQueue}>
+              Schedule ({checkedIndices.size})
+            </button>
+            <button type="button" className="btn primary" disabled={Boolean(busy)} onClick={onBulkSend}>
+              Send Now ({checkedIndices.size})
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="table-wrap">
         {leads.length === 0 && busy ? (
@@ -259,7 +254,20 @@ export default function LeadTable({
           <table>
             <thead>
               <tr>
-                <th style={{ width: 28 }}></th>
+                <th style={{ width: 28 }}>
+                  <input
+                    type="checkbox"
+                    title="Select or deselect all visible leads"
+                    checked={leads.length > 0 && leads.every((l) => checkedIndices.has(l.index))}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setCheckedIndices(new Set(leads.map((l) => l.index)));
+                      } else {
+                        setCheckedIndices(new Set());
+                      }
+                    }}
+                  />
+                </th>
                 <th>Business</th>
                 <th>Location</th>
                 <th>Contact</th>
@@ -269,49 +277,7 @@ export default function LeadTable({
             <tbody>
               {leads.map((l) => {
                 const d = draftsByIndex[l.index];
-                async function downloadFiltered(kind) {
-    const filterSlugMap = {
-      eligible: "email_ready",
-      has_email: "has_email",
-      verified_email: "verified_email",
-      email_and_whatsapp: "email_and_whatsapp",
-      has_whatsapp: "whatsapp_available",
-      no_email: "no_email",
-      high_quality: "high_fit_70plus",
-      needs_review: "needs_check",
-      excluded: "excluded",
-      sent: "already_sent",
-      all: "all",
-    };
-    const parts = [
-      selectedFile === "__all__" ? "all_leads" : (selectedFile || "leads").replace(/\.xlsx$/i, ""),
-      filterSlugMap[filterMode] || filterMode || "all",
-    ];
-    if (categoryFilter) parts.push(categoryFilter.replace(/[^a-z0-9]+/gi, "_"));
-    if (outreachStatusFilter) parts.push(outreachStatusFilter);
-    if (search.trim()) parts.push("search");
-    parts.push(new Date().toISOString().slice(0, 10));
-
-    const stem = parts.filter(Boolean).join("_").toLowerCase();
-    const dlName = `${stem}.${kind}`;
-    const res = await fetch("/api/exports/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, name: stem, leads }),
-    });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = dlName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  return (
+                return (
                   <tr
                     key={l.index}
                     className={`lead-row ${activeIndex === l.index ? "selected-preview" : ""}`}
@@ -332,9 +298,10 @@ export default function LeadTable({
                       />
                     </td>
                     <td>
-                      <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span>{l.short_name || l.business}</span>
-                        <ScorePill score={l.quality_score} />
+                        <ScorePill score={l.business_fit_score ?? l.quality_score} label="Fit" title="Business Fit Score (0-100)" />
+                        <ScorePill score={l.contactability_score} label="Reach" title="Email & Contactability Score (0-100)" />
                       </div>
                       <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.why || "Needs website check"}</div>
                     </td>
@@ -343,7 +310,10 @@ export default function LeadTable({
                       <div style={{ fontSize: 11, color: "var(--muted)" }}>{l.city}</div>
                     </td>
                     <td className="email-cell" title={l.email || ""}>
-                      <div>{l.email || <span style={{ color: "var(--muted)" }}>No email</span>}</div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>{l.email || <span style={{ color: "var(--muted)" }}>Needs email</span>}</span>
+                        {l.email && <EmailVerifyPill status={l.email_status} />}
+                      </div>
                       {l.whatsapp_number && (
                         <div style={{ fontSize: 11, color: "#34d399" }}>
                           WA: +{l.whatsapp_number}

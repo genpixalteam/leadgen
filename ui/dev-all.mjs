@@ -74,12 +74,23 @@ process.on("SIGINT", () => shutdown(0));
 process.on("SIGTERM", () => shutdown(0));
 
 const watchTarget = fs.existsSync(backendDir) ? backendDir : rootDir;
+const seenMtimes = new Map();
+
 fs.watch(watchTarget, { recursive: true, persistent: true }, (_event, filename) => {
-  if (!filename || !filename.endsWith(".py")) return;
+  if (!filename || !filename.endsWith(".py") || filename.includes("__pycache__")) return;
+  const fullPath = path.join(watchTarget, filename);
+  let mtimeMs = 0;
+  try {
+    mtimeMs = fs.statSync(fullPath).mtimeMs;
+  } catch {
+    return;
+  }
+  if (seenMtimes.get(fullPath) === mtimeMs) return;
+  seenMtimes.set(fullPath, mtimeMs);
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(() => {
     restartApi(`Detected change in ${filename}`);
-  }, 250);
+  }, 400);
 });
 
 startApi();

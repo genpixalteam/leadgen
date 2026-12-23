@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { formatCategoryLabel, scoreTone } from "../services/api";
+import { EmailVerifyPill } from "./StatusPill";
 
 export default function LeadDetailPane({
   activeLead,
@@ -12,14 +13,10 @@ export default function LeadDetailPane({
   subjLen,
   wordCount,
   busy,
-  delaySec,
-  setDelaySec,
   testTo,
   setTestTo,
-  checkedCount,
   onCustomizeWithGemini,
-  onQueueApproved,
-  onSendNow,
+  onSendSingle,
   onSendTest,
   onEnrichLead,
   onMarkStatus,
@@ -60,7 +57,8 @@ export default function LeadDetailPane({
     );
   }
 
-  const scoreVal = activeLead.quality_score ?? activeLead.score ?? 0;
+  const scoreVal = activeLead.business_fit_score ?? activeLead.quality_score ?? activeLead.score ?? 0;
+  const reachVal = activeLead.contactability_score ?? 0;
 
   return (
     <div className="preview-pane">
@@ -70,7 +68,12 @@ export default function LeadDetailPane({
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <strong style={{ fontSize: 15 }}>{activeLead.business}</strong>
-              <span className={`pill ${scoreTone(scoreVal)}`}>{scoreVal}/100 Fit</span>
+              <span className={`pill ${scoreTone(scoreVal)}`} title="How well this business fits your ideal client">
+                Fit: {scoreVal}/100
+              </span>
+              <span className={`pill ${scoreTone(reachVal)}`} title="How reachable & verified their email/WhatsApp is">
+                Reach: {reachVal}/100
+              </span>
             </div>
             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 3 }}>
               {formatCategoryLabel(activeLead.category || activeLead.industry)} • {activeLead.city}
@@ -132,8 +135,9 @@ export default function LeadDetailPane({
       {channel === "email" && (
         <>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <span>To: <strong>{activeLead.email || "No email found"}</strong></span>
+              {activeLead.email && <EmailVerifyPill status={activeLead.email_status} />}
               {activeLead.email && (
                 <button className="btn ghost" style={{ padding: "2px 6px", fontSize: 11 }} onClick={() => onCopyEmail(activeLead.email)}>
                   Copy
@@ -230,16 +234,16 @@ export default function LeadDetailPane({
                 checked={Boolean(activeDraft.approved)}
                 onChange={(e) => updateActiveDraft({ approved: e.target.checked }, { resetApproval: false })}
               />
-              Approve final text
+              {activeDraft.approved ? "Approved & Ready" : "Approve this draft"}
             </label>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button className="btn" disabled={Boolean(busy) || checkedCount === 0} onClick={onQueueApproved}>
-                Queue ({checkedCount})
-              </button>
-              <button className="btn primary" disabled={Boolean(busy) || checkedCount === 0} onClick={onSendNow}>
-                Send Now ({checkedCount})
-              </button>
-            </div>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={Boolean(busy) || activeLead.needs_review || !activeLead.email}
+              onClick={onSendSingle}
+            >
+              Send This Email
+            </button>
           </div>
 
           <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
@@ -250,16 +254,7 @@ export default function LeadDetailPane({
               onChange={(e) => setTestTo(e.target.value)}
               style={{ flex: 1 }}
             />
-            <input
-              type="number"
-              min={1}
-              max={120}
-              value={delaySec}
-              onChange={(e) => setDelaySec(e.target.value)}
-              style={{ width: 62 }}
-              title="Delay between emails (sec)"
-            />
-            <button className="btn" disabled={Boolean(busy)} onClick={onSendTest}>
+            <button type="button" className="btn" disabled={Boolean(busy)} onClick={onSendTest}>
               Send Test
             </button>
           </div>

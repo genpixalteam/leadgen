@@ -1,18 +1,17 @@
 import React from "react";
-import { formatBatchName } from "../services/api";
+import { formatCategoryLabel } from "../services/api";
 
 export default function Sidebar({
   settings,
   config,
   queueData,
   quotaData,
-  exportsList,
-  selectedFile,
+  categoryCounts,
+  categoryFilter,
+  totalLeadsCount,
   busy,
   onOpenGenerate,
-  onSelectExport,
-  onDeleteExport,
-  onDeleteAllExports,
+  onSelectCategory,
 }) {
   return (
     <aside className="sidebar">
@@ -26,65 +25,33 @@ export default function Sidebar({
         disabled={Boolean(busy)}
         onClick={onOpenGenerate}
       >
-        + New Lead Batch
+        + Find New Leads
       </button>
 
       <div className="card" style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>Saved Batches ({exportsList.length})</h3>
-          {exportsList.length > 0 && (
-            <button
-              className="btn ghost"
-              style={{ padding: "2px 6px", fontSize: 11, color: "#fca5a5" }}
-              disabled={Boolean(busy)}
-              onClick={onDeleteAllExports}
-            >
-              Clear All
-            </button>
-          )}
-        </div>
+        <h3 style={{ margin: "0 0 8px" }}>Categories</h3>
         <div className="export-list" style={{ flex: 1, maxHeight: "none" }}>
           <div
-            className={`export-item ${selectedFile === "__all__" ? "active" : ""}`}
-            onClick={() => onSelectExport("__all__")}
+            className={`export-item ${!categoryFilter ? "active" : ""}`}
+            onClick={() => onSelectCategory("")}
           >
             <div className="export-info">
               <div className="export-name">All Leads</div>
-              <div className="export-meta">All saved businesses</div>
+              <div className="export-meta">{totalLeadsCount} businesses (newest first)</div>
             </div>
           </div>
-          {exportsList.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--muted)", padding: "12px 4px" }}>
-              No saved Excel batches yet.
-            </div>
-          ) : (
-            exportsList.map((f) => (
-              <div
-                key={f.name}
-                className={`export-item ${selectedFile === f.name ? "active" : ""}`}
-                onClick={() => onSelectExport(f.name)}
-              >
-                <div className="export-info" title={f.name}>
-                  <div className="export-name">{formatBatchName(f.name)}</div>
-                  <div className="export-meta">
-                    {f.size_kb} KB • {f.has_crm_csv ? "Ready" : "Spreadsheet"}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="export-delete-btn"
-                  title={`Delete ${f.name}`}
-                  disabled={Boolean(busy)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteExport(f.name);
-                  }}
-                >
-                  ×
-                </button>
+          {(categoryCounts || []).map((c) => (
+            <div
+              key={c.slug}
+              className={`export-item ${categoryFilter === c.slug ? "active" : ""}`}
+              onClick={() => onSelectCategory(c.slug)}
+            >
+              <div className="export-info">
+                <div className="export-name">{formatCategoryLabel(c.slug)} Leads</div>
+                <div className="export-meta">{c.count} businesses</div>
               </div>
-            ))
-          )}
+            </div>
+          ))}
         </div>
       </div>
 

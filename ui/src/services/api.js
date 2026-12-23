@@ -75,10 +75,12 @@ export function formatIndustryLabel(industry) {
 }
 
 export function getCategoryBucket(lead) {
+  const slug = String(lead?.category_slug || "").trim().toLowerCase();
+  if (slug) return slug;
   const ind = String(lead?.industry || "default").toLowerCase();
   if (ind !== "default") return ind;
   const rawCat = String(lead?.category || "").trim().toLowerCase();
-  return rawCat || "default";
+  return rawCat || "other";
 }
 
 export function formatCategoryLabel(cat) {

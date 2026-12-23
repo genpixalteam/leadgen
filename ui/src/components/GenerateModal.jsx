@@ -26,6 +26,8 @@ export default function GenerateModal({
   setGenExcludeSeen,
   genEmailOnly,
   setGenEmailOnly,
+  genNoQualify,
+  setGenNoQualify,
   onGenerate,
 }) {
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -48,10 +50,14 @@ export default function GenerateModal({
               <span style={{ color: "var(--muted)", fontSize: 12 }}>Business Type</span>
               <select value={genCategory} onChange={(e) => setGenCategory(e.target.value)}>
                 <option value="">Auto ({rotation.planned.category})</option>
+                <option value="startup">Startups &amp; Tech Companies</option>
+                <option value="marketing agency">Independent Agencies</option>
+                <option value="ecommerce">Emerging Brands / Online Stores</option>
+                <option value="consulting">B2B / Consulting Firms</option>
                 {(rotation.categories || []).map((c) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
-                <option value="__custom__">Custom business type...</option>
+                <option value="__custom__">Other business type...</option>
               </select>
             </label>
             {genCategory === "__custom__" && (
@@ -94,11 +100,12 @@ export default function GenerateModal({
             {showAdvanced && (
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8, padding: 10 }}>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <span style={{ color: "var(--muted)", fontSize: 12 }}>Data Source</span>
+                  <span style={{ color: "var(--muted)", fontSize: 12 }}>Search Sources</span>
                   <select value={genSource} onChange={(e) => setGenSource(e.target.value)}>
                     <option value="">Auto ({formatSourceLabel(rotation.planned.source)})</option>
-                    <option value="overture">Deep Places (Overture — better websites & emails)</option>
-                    <option value="osm">Fast Map (OSM — ~45s)</option>
+                    <option value="multi">All Sources Combined (Most Leads)</option>
+                    <option value="overture">Deep Places Search (Overture)</option>
+                    <option value="osm">Fast Map Search (OSM ~45s)</option>
                   </select>
                 </label>
                 <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -121,12 +128,16 @@ export default function GenerateModal({
                   </label>
                 </div>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                  <input type="checkbox" checked={genExcludeSeen} onChange={(e) => setGenExcludeSeen(e.target.checked)} />
-                  Skip businesses already seen in previous batches
+                  <input type="checkbox" checked={Boolean(genNoQualify)} onChange={(e) => setGenNoQualify(e.target.checked)} />
+                  Include all genuine businesses (even if they already have a decent website)
                 </label>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                  <input type="checkbox" checked={genEmailOnly} onChange={(e) => setGenEmailOnly(e.target.checked)} />
-                  Only keep leads with an email address (discard WhatsApp/phone-only)
+                  <input type="checkbox" checked={genExcludeSeen} onChange={(e) => setGenExcludeSeen(e.target.checked)} />
+                  Skip businesses already saved in previous searches
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+                  <input type="checkbox" checked={!genEmailOnly} onChange={(e) => setGenEmailOnly(!e.target.checked)} />
+                  Keep businesses without an email in &quot;Needs Email Found&quot; list
                 </label>
               </div>
             )}

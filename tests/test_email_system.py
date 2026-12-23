@@ -100,6 +100,7 @@ class TestEmailComposerAndVisuals(unittest.TestCase):
             },
         ]
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             preview_dir = Path(tmp) / "previews"
             preview_dir.mkdir(parents=True, exist_ok=True)
@@ -166,6 +167,7 @@ class TestEmailComposerAndVisuals(unittest.TestCase):
 
 class TestReplyParserAndSuppression(unittest.TestCase):
     def test_yes_reply_quoting_opt_out_line_is_not_suppressed(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             sup_path = tmp_path / "do_not_email.csv"
@@ -261,6 +263,7 @@ class TestSchedulerSafeguards(unittest.TestCase):
         }
 
     def test_restart_with_overdue_emails_does_not_burst_send(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             q_path = tmp_path / "queue.json"
@@ -299,6 +302,7 @@ class TestSchedulerSafeguards(unittest.TestCase):
             self.assertEqual(scheduler.load_queue(q_path)[0]["status"], "overdue")
 
     def test_duplicate_send_prevention_and_crash_recovery(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             q_path = tmp_path / "queue.json"
@@ -338,6 +342,7 @@ class TestSchedulerSafeguards(unittest.TestCase):
             self.assertEqual(len(sent_calls), 0)
 
     def test_editing_approved_email_resets_approval_and_blocks_send(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             q_path = tmp_path / "queue.json"
@@ -410,6 +415,7 @@ class TestSchedulerSafeguards(unittest.TestCase):
         self.assertEqual((local_slot2.hour, local_slot2.minute), (14, 30))
 
     def test_dry_run_mode_blocks_live_dispatch(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             q_path = tmp_path / "queue.json"
@@ -473,6 +479,7 @@ class TestSignatureRegression(unittest.TestCase):
                 ("https://cdn.example/mark.png", None),
             )
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             fake_png = Path(tmp) / "mark.png"
             fake_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
@@ -624,6 +631,7 @@ class TestSettingsRegression(unittest.TestCase):
         self.assertEqual(raw["daily_cap"], 15)
 
     def test_load_settings_env_alignment_and_override(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env_path = tmp_path / ".env"
@@ -651,6 +659,7 @@ class TestMailerRegression(unittest.TestCase):
     def test_load_leads_xlsx_crm_merge_preserves_audit_fields(self) -> None:
         import openpyxl
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             xlsx_path = tmp_path / "leads.xlsx"
@@ -702,6 +711,7 @@ class TestMailerRegression(unittest.TestCase):
             self.assertEqual(rows[0]["a11y_top_issues"], "missing-alt")
 
     def test_evaluate_lead_rejects_blank_status_blank_tier_and_noncommercial(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             sup_path = Path(tmp) / "do_not_email.csv"
             with mock.patch.object(
@@ -757,6 +767,7 @@ class TestMailerRegression(unittest.TestCase):
                 dry_run=True,
             )
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             fake_png = Path(tmp) / "genpixel-mark.png"
             fake_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
@@ -789,6 +800,7 @@ class TestMailerRegression(unittest.TestCase):
                 self.assertIn("<genpixel-mark>", cids)
 
     def test_mailer_main_dedup_needs_review_and_mid_batch_sent_tracking(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             csv_path = tmp_path / "batch.csv"
@@ -885,6 +897,7 @@ class TestMailerRegression(unittest.TestCase):
                 log_mock.assert_not_called()
 
     def test_mailer_test_to_skips_needs_review_before_limit_and_never_logs(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             csv_path = tmp_path / "batch.csv"
@@ -1430,6 +1443,7 @@ class TestReplyParserAndSuppressionRegression(unittest.TestCase):
     def test_suppression_thread_safety_and_isolated_ledger_sync(self) -> None:
         from leadgen.ledger import Ledger
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             sup_path = tmp_path / "do_not_email.csv"
@@ -1484,6 +1498,7 @@ class TestSchedulerExtendedRegression(unittest.TestCase):
         }
 
     def test_cross_file_idempotency_allow_unapproved_and_sent_log_check(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             q_path = tmp_path / "queue.json"
@@ -1549,6 +1564,7 @@ class TestSchedulerExtendedRegression(unittest.TestCase):
         self.assertTrue(scheduler.is_in_send_window(s0, industry="shop", settings=self.settings))
         self.assertFalse(scheduler.is_in_send_window(sunday_utc, industry="shop", settings=self.settings))
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             q_path = Path(tmp) / "queue.json"
             scheduler.save_queue(
@@ -1562,6 +1578,7 @@ class TestSchedulerExtendedRegression(unittest.TestCase):
             self.assertEqual(res["scheduled_at"], "2026-12-16T05:00:00+00:00")
 
     def test_process_due_items_rate_limit_window_recheck_and_count_sent_today(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             q_path = tmp_path / "queue.json"
@@ -1710,6 +1727,7 @@ class TestSchedulerExtendedRegression(unittest.TestCase):
             )
 
     def test_apply_reply_events_suppresses_dsn_bounces_and_sent_log_only(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             sup_path = tmp_path / "do_not_email.csv"
@@ -1776,6 +1794,7 @@ class TestServerAndDailyLeadsRegression(unittest.TestCase):
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
     def test_api_send_guards_logging_and_queue_count(self) -> None:
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             sent_log = tmp_path / "sent_log.csv"
@@ -1822,6 +1841,8 @@ class TestServerAndDailyLeadsRegression(unittest.TestCase):
                 orig_is_sup = suppression.is_suppressed
 
                 with mock.patch.object(
+                    server.quota_tracker, "can_send", return_value=(True, "", {})
+                ), mock.patch.object(
                     mailer, "load_env", return_value=env
                 ), mock.patch.object(
                     settings_store, "load_settings", return_value=cfg
@@ -1903,6 +1924,7 @@ class TestServerAndDailyLeadsRegression(unittest.TestCase):
     def test_daily_leads_queue_generated_leads_unapproved_only(self) -> None:
         import openpyxl
 
+        from backend.storage import lead_store
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             xlsx_path = tmp_path / "daily.xlsx"

@@ -29,6 +29,7 @@ from backend.pipeline import contact_enricher  # noqa: E402
 from backend.pipeline import daily_leads  # noqa: E402
 from backend.outreach import email_composer  # noqa: E402
 from backend.storage import lead_store  # noqa: E402
+from backend.storage import logger as app_logger  # noqa: E402
 from backend.outreach import mailer  # noqa: E402
 from backend.outreach import quota_tracker  # noqa: E402
 from backend.outreach import reply_parser  # noqa: E402
@@ -63,9 +64,6 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("leadgen.server")
-
-_GENERATE_LOCK = threading.Lock()
-_GENERATE_STATE: dict = {"running": False, "progress": "", "result": None}
 
 
 class LeadgenHTTPServer(ThreadingHTTPServer):
@@ -174,6 +172,7 @@ def _list_exports() -> list[dict]:
 def _get_leads(filename: str, *, include_no_email: bool = False) -> dict:
     cfg = settings_store.load_settings()
     sent_emails = mailer.load_sent_emails()
+    suppressed_emails = set(suppression.load_suppressed().keys())
     extra_brands = mailer.load_exclude_brands()
 
     if filename in ("__all__", "__db__"):
@@ -184,6 +183,8 @@ def _get_leads(filename: str, *, include_no_email: bool = False) -> dict:
             {
                 "Business": l["name"],
                 "Category": l["category"],
+                "category_slug": l.get("category_slug") or lead_store.normalize_category_slug(l["category"], l["name"]),
+                "created_at": l.get("created_at") or "",
                 "City": l["city"],
                 "Address": l["address"],
                 "Website": l["website"],
@@ -237,6 +238,7 @@ def _get_leads(filename: str, *, include_no_email: bool = False) -> dict:
             allowed_tiers={"A", "B"},
             sent_emails=sent_emails,
             extra_brands=extra_brands,
+            suppressed_emails=suppressed_emails,
         )
         composed = email_composer.compose_email(row, cfg)
         if ok and composed.needs_review:
@@ -304,6 +306,15 @@ def _get_leads(filename: str, *, include_no_email: bool = False) -> dict:
         if not (stored.get("primary_email") or em_norm):
             counts["no_email"] += 1
 
+        primary_em = stored.get("primary_email") or row.get("Email") or row.get("email") or ""
+        primary_em_status = stored.get("primary_email_status") or row.get("email_status") or ""
+        contact_score = scoring_v2.compute_contactability_score(
+            email=primary_em,
+            email_status=primary_em_status,
+            whatsapp_status=wa_status,
+            phone_e164=wa_phone_e164,
+        )
+
         enriched.append(
             {
                 "index": idx,
@@ -311,11 +322,15 @@ def _get_leads(filename: str, *, include_no_email: bool = False) -> dict:
                 "business": row.get("Business") or row.get("name") or "",
                 "short_name": composed.short_name,
                 "category": row.get("Category") or row.get("category") or "",
+                "category_slug": stored.get("category_slug") or row.get("category_slug") or lead_store.normalize_category_slug(str(row.get("Category") or row.get("category") or ""), str(row.get("Business") or row.get("name") or "")),
+                "created_at": stored.get("created_at") or "",
                 "industry": composed.industry,
                 "city": row.get("City") or row.get("city") or "",
                 "tier": stored.get("tier") or row.get("Tier") or row.get("tier") or "B",
                 "score": q_score,
                 "quality_score": q_score,
+                "business_fit_score": q_score,
+                "contactability_score": contact_score,
                 "score_breakdown": s_breakdown,
                 "recommended_services": rec_services,
                 "outreach_priority": stored.get("outreach_priority") or "ENRICH_QUEUE",
@@ -331,8 +346,8 @@ def _get_leads(filename: str, *, include_no_email: bool = False) -> dict:
                 "website": row.get("Website") or row.get("website") or "",
                 "why": row.get("Why a lead") or row.get("why") or "",
                 "pitch": row.get("Pitch") or row.get("opener") or "",
-                "email": stored.get("primary_email") or row.get("Email") or row.get("email") or "",
-                "email_status": stored.get("primary_email_status") or row.get("email_status") or "",
+                "email": primary_em,
+                "email_status": primary_em_status,
                 "emails": stored.get("emails") or [],
                 "owner_name": row.get("owner_name") or "",
                 "source": row.get("Source") or row.get("source") or "",
@@ -388,41 +403,6 @@ class LeadgenHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/exports":
                 _json_response(self, 200, {"files": _list_exports()})
-                return
-
-            if parsed.path == "/api/exports/download":
-                qs = parse_qs(parsed.query)
-                filename = (qs.get("file") or ["__all__"])[0]
-                kind = ((qs.get("kind") or ["xlsx"])[0] or "xlsx").lower()
-                if kind not in ("xlsx", "csv"):
-                    _json_response(self, 400, {"error": f"Unsupported download kind: {kind}"})
-                    return
-
-                if filename in ("__all__", "__db__"):
-                    db_leads = lead_store.list_leads()["leads"]
-                    payload, ctype = _build_leads_export(db_leads, kind)
-                    dl_name = f"all_leads.{kind}"
-                else:
-                    target = _safe_export_path(filename)
-                    if kind == "csv":
-                        csv_path = target.with_name(f"{target.stem}_crm.csv")
-                        if not csv_path.exists():
-                            raise FileNotFoundError(f"CSV export not found: {csv_path.name}")
-                        payload = csv_path.read_bytes()
-                        ctype = "text/csv; charset=utf-8"
-                        dl_name = csv_path.name
-                    else:
-                        payload = target.read_bytes()
-                        ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        dl_name = target.name
-
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
-                self.send_header("Content-Length", str(len(payload)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(payload)
                 return
 
             if parsed.path == "/api/exports/download":
@@ -576,6 +556,16 @@ class LeadgenHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/crm/analytics":
                 _json_response(self, 200, lead_store.get_analytics())
+                return
+
+            if parsed.path == "/api/logs":
+                qs = parse_qs(parsed.query)
+                rows = lead_store.list_app_logs(
+                    module=(qs.get("module") or [""])[0],
+                    level=(qs.get("level") or [""])[0],
+                    limit=int((qs.get("limit") or ["200"])[0] or 200),
+                )
+                _json_response(self, 200, {"logs": rows})
                 return
 
             if parsed.path in ("/api/leads/export.xlsx", "/api/leads/export.csv"):
@@ -761,6 +751,12 @@ class LeadgenHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/api/settings":
                 saved = settings_store.save_settings(body)
+                app_logger.log_event(
+                    "settings",
+                    "SETTINGS_SAVED",
+                    f"Updated studio & sending settings (live_sending={saved.get('live_sending_enabled')}, daily_cap={saved.get('daily_cap')})",
+                    status="ok",
+                )
                 _json_response(self, 200, {"ok": True, "settings": saved})
                 return
 
@@ -820,6 +816,68 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                     reason=str(body.get("reason") or "Cancelled by user"),
                 )
                 _json_response(self, 200, {"ok": True, "item": updated})
+                return
+
+            if parsed.path == "/api/queue/process":
+                cfg = settings_store.load_settings()
+                env = mailer.load_env()
+                if not cfg.get("live_sending_enabled", False):
+                    _json_response(
+                        self,
+                        200,
+                        {
+                            "ok": True,
+                            "dry_run": True,
+                            "sent": 0,
+                            "message": "Test Mode is active. Enable Live Sending in Settings to dispatch due emails.",
+                        },
+                    )
+                    return
+                gmail_user = env.get("GMAIL_USER") or ""
+                gmail_pass = env.get("GMAIL_APP_PASSWORD") or ""
+                try:
+                    smtp_port = int(env.get("SMTP_PORT") or 465)
+                except (TypeError, ValueError):
+                    smtp_port = 465
+                smtp_encryption = (
+                    env.get("SMTP_ENCRYPTION") or ("SSL" if smtp_port == 465 else "STARTTLS")
+                ).strip().upper()
+
+                def _dispatch_due(item: dict) -> str:
+                    msg_id = mailer.send_via_gmail(
+                        gmail_user=gmail_user,
+                        gmail_app_password=gmail_pass,
+                        to_email=item["email"],
+                        subject=item["subject"],
+                        body=item["body"],
+                        sender_name=str(cfg.get("sender_name") or ""),
+                        reply_to=str(cfg.get("sender_email") or env.get("REPLY_TO") or gmail_user),
+                        smtp_host=env.get("SMTP_HOST") or "smtp.gmail.com",
+                        smtp_port=smtp_port,
+                        smtp_encryption=smtp_encryption,
+                        in_reply_to=item.get("thread_message_id") or "",
+                        references=item.get("thread_message_id") or "",
+                        settings=cfg,
+                        dry_run=False,
+                    )
+                    mailer.append_sent_log(
+                        {
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "email": item["email"],
+                            "business": item.get("business") or "",
+                            "category": item.get("category") or "",
+                            "city": item.get("city") or "",
+                            "tier": item.get("tier") or "",
+                            "subject": item["subject"],
+                            "status": "sent",
+                            "source_file": item.get("source_file") or "",
+                            "error": "",
+                        }
+                    )
+                    return msg_id
+
+                summary = scheduler.process_due_items(settings=cfg, send_fn=_dispatch_due)
+                _json_response(self, 200, {"ok": True, "dry_run": False, "summary": summary})
                 return
 
             if parsed.path == "/api/queue/mark-replied":
@@ -987,21 +1045,17 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                             )
                             continue
 
-                        industry = str(
-                            item.get("industry")
-                            or email_composer.resolve_industry(
-                                str(item.get("category") or ""), str(business)
-                            ).key
-                        )
                         if live_enabled and not scheduler.is_in_send_window(
-                            now_utc, industry=industry, settings=cfg
+                            now_utc,
+                            industry="",
+                            settings={**cfg, "send_start_hour": 0, "send_end_hour": 24, "industry_busy_hours": {}},
                         ):
                             results.append(
                                 {
                                     "email": to_email,
                                     "business": business,
                                     "status": "failed",
-                                    "error": "Outside configured send window or in industry busy hours",
+                                    "error": "Outside configured send window",
                                 }
                             )
                             continue
@@ -1048,7 +1102,15 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                             time.sleep(delay)
                     except Exception as exc:
                         err_msg = f"{type(exc).__name__}: {exc}"
-                        print(f"[API SEND ERROR] to={to_email}: {err_msg}", file=sys.stderr)
+                        app_logger.log_event(
+                            "email_send",
+                            "EMAIL_SEND_FAILED",
+                            err_msg,
+                            level="ERROR",
+                            recipient=to_email,
+                            business=business,
+                            status="failed",
+                        )
                         if live_enabled and not test_to:
                             mailer.append_sent_log(
                                 {
@@ -1082,8 +1144,9 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                     enrich_cap_override=int(raw_enrich) if raw_enrich not in (None, "") else None,
                     exclude_seen=bool(body.get("exclude_seen", True)),
                     email_only=bool(body.get("email_only", False)),
+                    no_qualify=bool(body.get("no_qualify", False)),
                     dry_run=False,
-                    keep_export_files=bool(body.get("keep_export_files", True)),
+                    keep_export_files=bool(body.get("keep_export_files", False)),
                 )
                 if body.get("async"):
                     with _GENERATE_LOCK:
@@ -1158,14 +1221,23 @@ class LeadgenHandler(BaseHTTPRequestHandler):
                 if not lead_ids:
                     _json_response(self, 400, {"error": "Missing lead_id or lead_ids"})
                     return
-                results = []
-                for lid in lead_ids[:20]:
+                details = []
+                for lid in lead_ids[:100]:
                     detail = lead_store.get_lead_detail(str(lid))
-                    if not detail:
-                        continue
-                    enr = contact_enricher.enrich_lead_contacts(detail)
-                    updated = lead_store.apply_enrichment_result(str(lid), enr)
+                    if detail:
+                        details.append(detail)
+                batch_results = contact_enricher.enrich_leads_batch(details, max_workers=8)
+                results = []
+                for detail, enr in batch_results:
+                    updated = lead_store.apply_enrichment_result(str(detail["id"]), enr)
                     results.append(updated)
+                found_emails = sum(1 for r in results if r.get("primary_email"))
+                app_logger.log_event(
+                    "enrichment",
+                    "ENRICH_BATCH_COMPLETE",
+                    f"Checked {len(results)} website(s); {found_emails} have emails.",
+                    status="ok",
+                )
                 _json_response(self, 200, {"ok": True, "enriched": results})
                 return
 
@@ -1378,9 +1450,52 @@ def main() -> None:
         )
         sys.exit(1)
 
-    migrated = lead_store.migrate_legacy_files()
-    if any(migrated.values()):
-        logger.info("Migrated legacy files into leadgen.db: %s", migrated)
+    from backend.storage import migrate_to_postgres, pg_adapter
+
+    if pg_adapter.is_postgres_configured():
+        dsn = pg_adapter.get_postgres_dsn()
+        safe_target = dsn.split("@")[-1] if "@" in dsn else "PostgreSQL"
+        try:
+            pg_adapter.init_pg_schema(dsn)
+            pcon = pg_adapter.PgConnWrapper(dsn)
+            try:
+                pg_count = pcon.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+            finally:
+                pcon.close()
+            if pg_count == 0 and (ROOT_DIR / "data" / "leadgen.db").exists():
+                pg_mig = migrate_to_postgres.migrate_sqlite_to_postgres()
+                logger.info("Migrated SQLite leadgen.db into PostgreSQL: %s", pg_mig)
+                print(f"[DB] Migrated SQLite data into PostgreSQL: {pg_mig}")
+                pcon2 = pg_adapter.PgConnWrapper(dsn)
+                try:
+                    pg_count = pcon2.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+                finally:
+                    pcon2.close()
+            msg = f"[DB] Connected to PostgreSQL ({safe_target}) — {pg_count} leads"
+            logger.info(msg)
+            print(msg)
+        except Exception as exc:
+            err_msg = f"[DB ERROR] PostgreSQL connection failed ({safe_target}): {type(exc).__name__}: {exc}"
+            logger.error(err_msg)
+            print(err_msg, file=sys.stderr)
+    else:
+        migrated = lead_store.migrate_legacy_files()
+        if any(migrated.values()):
+            logger.info("Migrated legacy files into leadgen.db: %s", migrated)
+        try:
+            lead_store.init_db()
+            scon = lead_store._connect()
+            try:
+                sq_count = scon.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+            finally:
+                scon.close()
+            msg = f"[DB] PostgreSQL not configured (DATABASE_URL/PGPASSWORD empty); using SQLite (data/leadgen.db) — {sq_count} leads"
+            logger.info(msg)
+            print(msg)
+        except Exception as exc:
+            err_msg = f"[DB ERROR] SQLite connection failed: {type(exc).__name__}: {exc}"
+            logger.error(err_msg)
+            print(err_msg, file=sys.stderr)
 
     reconcile_counts = scheduler.reconcile_on_startup()
     if reconcile_counts["overdue"] or reconcile_counts["interrupted"]:

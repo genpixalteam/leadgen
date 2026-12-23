@@ -486,9 +486,9 @@ def count_sent_today(
                 continue
 
     if sent_log_path is not None:
-        import mailer
-        if Path(sent_log_path).resolve() == mailer.SENT_LOG_PATH.resolve():
-            import lead_store
+        default_sent_log = ROOT_DIR / "data" / "sent_log.csv"
+        if Path(sent_log_path).resolve() == default_sent_log.resolve():
+            from backend.storage import lead_store
             sent_rows = lead_store.list_sent_log()
         elif sent_log_path.exists():
             with sent_log_path.open("r", encoding="utf-8", newline="") as f:

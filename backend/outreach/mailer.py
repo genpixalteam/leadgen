@@ -23,6 +23,7 @@ from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
 
 from backend.outreach import quota_tracker, suppression
+from backend.storage import logger as app_logger
 from backend.outreach.email_composer import compose_email, rewrite_with_gemini
 from leadgen.quality import looks_like_chain
 from leadgen.templates import render_opener
@@ -150,8 +151,11 @@ def load_exclude_brands(path: Path = EXCLUDE_BRANDS_PATH) -> list[str]:
     return items
 
 
+_DEFAULT_SENT_LOG_PATH = DATA_DIR / "sent_log.csv"
+
+
 def _is_default_sent_log(path: Path | None) -> bool:
-    return path is None or Path(path).resolve() == SENT_LOG_PATH.resolve()
+    return path is None or Path(path).resolve() == _DEFAULT_SENT_LOG_PATH.resolve()
 
 
 def load_sent_emails(path: Path = SENT_LOG_PATH) -> set[str]:
@@ -336,6 +340,7 @@ def evaluate_lead(
     allowed_tiers: set[str],
     sent_emails: set[str],
     extra_brands: list[str],
+    suppressed_emails: set[str] | None = None,
     include_risky: bool = False,
     exclude_noncommercial: bool = True,
     exclude_chains: bool = True,
@@ -365,7 +370,10 @@ def evaluate_lead(
     if dedupe_sent and email in sent_emails:
         return False, "already_sent"
 
-    if suppression.is_suppressed(email):
+    if suppressed_emails is not None:
+        if email in suppressed_emails:
+            return False, "do_not_email"
+    elif suppression.is_suppressed(email):
         return False, "do_not_email"
 
     return True, ""
@@ -556,6 +564,14 @@ def send_via_gmail(
         )
 
     if dry_run:
+        app_logger.log_event(
+            "email_send",
+            "EMAIL_DRY_RUN",
+            f"Simulated email (Test Mode) — subject: {subject}",
+            recipient=to_email,
+            status="dry_run",
+            details={"message_id": msg_id, "subject": subject},
+        )
         return msg_id
 
     recipient_count = max(1, len([addr for addr in str(to_email or "").split(",") if addr.strip()]))
@@ -587,6 +603,14 @@ def send_via_gmail(
             accepted=True,
             smtp_host=smtp_host,
         )
+        app_logger.log_event(
+            "email_send",
+            "EMAIL_SMTP_ACCEPTED",
+            f"Email accepted by SMTP ({smtp_host}:{smtp_port}) — subject: {subject}",
+            recipient=to_email,
+            status="sent",
+            details={"message_id": msg_id, "sender": gmail_user, "subject": subject},
+        )
     except smtplib.SMTPAuthenticationError as exc:
         quota_tracker.record_send_result(
             sender_email=gmail_user,
@@ -596,9 +620,14 @@ def send_via_gmail(
             exc=exc,
             smtp_host=smtp_host,
         )
-        print(
-            f"[SMTP AUTH ERROR] user={gmail_user} host={smtp_host}:{smtp_port}: {exc}",
-            file=sys.stderr,
+        app_logger.log_event(
+            "email_send",
+            "EMAIL_SMTP_AUTH_ERROR",
+            f"SMTP authentication failed ({smtp_host}:{smtp_port}): {exc}",
+            level="ERROR",
+            recipient=to_email,
+            status="failed",
+            details={"sender": gmail_user, "error": str(exc)},
         )
         raise
     except (smtplib.SMTPException, OSError) as exc:
@@ -609,6 +638,15 @@ def send_via_gmail(
             accepted=False,
             exc=exc,
             smtp_host=smtp_host,
+        )
+        app_logger.log_event(
+            "email_send",
+            "EMAIL_SMTP_ERROR",
+            f"SMTP send failed ({smtp_host}:{smtp_port}): {type(exc).__name__}: {exc}",
+            level="ERROR",
+            recipient=to_email,
+            status="failed",
+            details={"sender": gmail_user, "error": str(exc)},
         )
         print(
             f"[SMTP ERROR] to={to_email} host={smtp_host}:{smtp_port}: {type(exc).__name__}: {exc}",

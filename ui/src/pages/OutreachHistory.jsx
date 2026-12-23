@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { apiJson } from "../services/api";
 
 export default function OutreachHistory({
   queueData,
@@ -16,6 +17,33 @@ export default function OutreachHistory({
   onDeleteSentEntry,
 }) {
   const [view, setView] = useState("scheduled");
+  const [logs, setLogs] = useState([]);
+  const [logModule, setLogModule] = useState("");
+  const [logLevel, setLogLevel] = useState("");
+  const [logsLoading, setLogsLoading] = useState(false);
+
+  async function loadLogs(mod = logModule, lvl = logLevel) {
+    setLogsLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (mod) qs.set("module", mod);
+      if (lvl) qs.set("level", lvl);
+      qs.set("limit", "200");
+      const res = await apiJson(`/api/logs?${qs.toString()}`);
+      setLogs(res.logs || []);
+    } catch {
+      // ignore
+    } finally {
+      setLogsLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (view === "logs") {
+      loadLogs(logModule, logLevel);
+    }
+  }, [view, logModule, logLevel]);
+
   const items = queueData.items || [];
   const todaySent = queueData?.sent_today ?? 0;
   const dailyCap = queueData?.daily_cap ?? 20;
@@ -30,6 +58,9 @@ export default function OutreachHistory({
           <button className={`seg-tab ${view === "sent" ? "active" : ""}`} onClick={() => setView("sent")}>
             Sent Log ({sentLog.length})
           </button>
+          <button className={`seg-tab ${view === "logs" ? "active" : ""}`} onClick={() => setView("logs")}>
+            Activity Logs
+          </button>
         </div>
 
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -42,7 +73,7 @@ export default function OutreachHistory({
                 Check Inbox Replies
               </button>
             </>
-          ) : (
+          ) : view === "sent" ? (
             <>
               <span
                 className={`pill ${todaySent >= dailyCap ? "warn" : "ok"}`}
@@ -55,6 +86,23 @@ export default function OutreachHistory({
                   Delete All Sent
                 </button>
               )}
+            </>
+          ) : (
+            <>
+              <select value={logModule} onChange={(e) => setLogModule(e.target.value)} style={{ fontSize: 12 }}>
+                <option value="">All Activity</option>
+                <option value="email_send">Email Sending</option>
+                <option value="enrichment">Website &amp; Email Finder</option>
+                <option value="settings">Settings</option>
+              </select>
+              <select value={logLevel} onChange={(e) => setLogLevel(e.target.value)} style={{ fontSize: 12 }}>
+                <option value="">All Levels</option>
+                <option value="ERROR">Errors Only</option>
+                <option value="INFO">Info Only</option>
+              </select>
+              <button className="btn" disabled={logsLoading} onClick={() => loadLogs(logModule, logLevel)}>
+                {logsLoading ? "Refreshing..." : "Refresh Logs"}
+              </button>
             </>
           )}
         </div>
@@ -149,7 +197,7 @@ export default function OutreachHistory({
             </table>
           )}
         </div>
-      ) : (
+      ) : view === "sent" ? (
         <div className="table-wrap">
           {sentLog.length === 0 ? (
             <div className="empty-state">
@@ -186,6 +234,42 @@ export default function OutreachHistory({
                         Delete
                       </button>
                     </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      ) : (
+        <div className="table-wrap">
+          {logs.length === 0 ? (
+            <div className="empty-state">
+              <div style={{ fontWeight: 600, color: "var(--text)" }}>No activity logs yet</div>
+              <div style={{ fontSize: 12 }}>Email sends, errors, and settings updates will appear here.</div>
+            </div>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Level</th>
+                  <th>Event</th>
+                  <th>Recipient</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {logs.map((lg) => (
+                  <tr key={lg.id}>
+                    <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{(lg.timestamp || "").slice(0, 19).replace("T", " ")}</td>
+                    <td>
+                      <span className={`pill ${lg.level === "ERROR" ? "bad" : lg.status === "sent" ? "ok" : ""}`}>
+                        {lg.level}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: 12 }}>{lg.action || lg.module}</td>
+                    <td style={{ fontSize: 12 }}>{lg.recipient || lg.business || "—"}</td>
+                    <td style={{ fontSize: 12, color: "var(--muted)" }}>{lg.message}</td>
                   </tr>
                 ))}
               </tbody>

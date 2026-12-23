@@ -209,6 +209,7 @@ def score_lead_v2(lead: dict, audit: dict | None = None) -> dict:
 
     return {
         "quality_score": total,
+        "business_fit_score": total,
         "tier": tier,
         "breakdown": {
             "icp_relevance": icp_pts,
@@ -219,6 +220,43 @@ def score_lead_v2(lead: dict, audit: dict | None = None) -> dict:
         "recommended_services": dedup_services,
         "reasons": reasons,
     }
+
+
+def compute_contactability_score(
+    *,
+    email: str = "",
+    email_status: str = "",
+    whatsapp_status: str = "",
+    phone_e164: str = "",
+) -> int:
+    """Compute independent 0-100 Email & Channel Contactability Score."""
+    em = (email or "").strip().lower()
+    st = (email_status or "").strip().lower()
+    pts = 0
+    if em and "@" in em:
+        if st in ("verified", "deliverable"):
+            pts += 55
+        elif st in ("likely_valid", "likely valid"):
+            pts += 42
+        elif st != "invalid":
+            pts += 25
+
+        dom = em.rsplit("@", 1)[-1]
+        if dom not in ("gmail.com", "yahoo.com", "yahoo.co.in", "hotmail.com", "outlook.com", "rediffmail.com"):
+            pts += 15
+        else:
+            pts += 5
+
+        local = em.split("@", 1)[0]
+        if local in ("info", "contact", "hello", "sales", "enquiry", "inquiry", "support", "team"):
+            pts += 10
+
+    if whatsapp_status in ("verified_link", "website_link", "likely_mobile"):
+        pts += 15
+    elif phone_e164:
+        pts += 8
+
+    return max(0, min(100, pts))
 
 
 def compute_outreach_priority(
@@ -232,7 +270,7 @@ def compute_outreach_priority(
     """Assign actionable outreach channel priority."""
     if quality_score < threshold:
         return "LOW_QUALITY"
-    if contact_status in ("EMAIL_VERIFIED", "EMAIL_UNVERIFIED"):
+    if contact_status in ("EMAIL_VERIFIED", "EMAIL_LIKELY_VALID", "EMAIL_UNVERIFIED"):
         return "EMAIL_OUTREACH"
     if whatsapp_status in ("verified_link", "likely_mobile"):
         return "WHATSAPP_OUTREACH"

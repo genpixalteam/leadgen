@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from backend.storage import pg_adapter
 from backend.pipeline.india_utils import normalize_indian_phone
 from backend.pipeline.scoring_v2 import compute_outreach_priority, score_lead_v2
 from backend.outreach.whatsapp_composer import (
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS leads (
     name TEXT NOT NULL,
     normalized_name TEXT NOT NULL,
     category TEXT DEFAULT '',
+    category_slug TEXT DEFAULT '',
     city TEXT DEFAULT '',
     address TEXT DEFAULT '',
     website TEXT DEFAULT '',
@@ -111,6 +113,7 @@ CREATE TABLE IF NOT EXISTS sent_log (
     email TEXT NOT NULL,
     business TEXT DEFAULT '',
     category TEXT DEFAULT '',
+    category_slug TEXT DEFAULT '',
     city TEXT DEFAULT '',
     tier TEXT DEFAULT '',
     subject TEXT DEFAULT '',
@@ -165,20 +168,81 @@ CREATE TABLE IF NOT EXISTS smtp_send_events (
     sent_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'INFO',
+    module TEXT NOT NULL DEFAULT 'app',
+    action TEXT NOT NULL DEFAULT '',
+    recipient TEXT DEFAULT '',
+    business TEXT DEFAULT '',
+    status TEXT DEFAULT '',
+    message TEXT NOT NULL,
+    details_json TEXT DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_cat_slug ON leads(category_slug);
 CREATE INDEX IF NOT EXISTS idx_leads_priority ON leads(outreach_priority, quality_score DESC);
 CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(outreach_status, contact_status);
 CREATE INDEX IF NOT EXISTS idx_lead_emails_email ON lead_emails(email);
 CREATE INDEX IF NOT EXISTS idx_sent_log_email ON sent_log(email);
 CREATE INDEX IF NOT EXISTS idx_queue_status ON outreach_queue(status, scheduled_for_utc);
 CREATE INDEX IF NOT EXISTS idx_smtp_events_sender_time ON smtp_send_events(sender_email, status, sent_at);
+CREATE INDEX IF NOT EXISTS idx_app_logs_time ON app_logs(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_app_logs_module ON app_logs(module, timestamp DESC);
 """
+
+
+_CATEGORY_SLUG_RULES: list[tuple[tuple[str, ...], str]] = [
+    (("clinic", "clinics", "dentist", "dental", "hospital", "doctor", "medical", "physio", "pharmacy", "diagnostic", "health", "vet"), "clinic"),
+    (("restaurant", "restaurants", "cafe", "cafes", "coffee", "bakery", "bakeries", "pizza", "bistro", "diner", "food", "catering", "hotel", "bar"), "restaurant"),
+    (("salon", "salons", "beauty", "spa", "hair", "barber", "nail", "parlour", "parlor"), "salon"),
+    (("gym", "gyms", "fitness", "yoga", "pilates", "crossfit"), "gym"),
+    (("real_estate", "real estate", "realtor", "property", "builder", "broker"), "real_estate"),
+    (("auto_repair", "auto", "garage", "car", "mechanic", "motors"), "auto_repair"),
+    (("startup", "tech", "software", "saas", "app"), "startup"),
+    (("agency", "marketing", "digital_agency", "creative", "design"), "agency"),
+    (("ecommerce", "shop", "store", "boutique", "retail", "clothing", "jewel"), "ecommerce"),
+    (("consulting", "consult", "legal", "lawyer", "accountant", "ca", "finance"), "consulting"),
+]
+
+
+def normalize_category_slug(category: str, name: str = "") -> str:
+    """Return a canonical category slug (e.g. 'clinic', 'restaurant', 'real_estate')."""
+    text = re.sub(r"[^a-z0-9]+", " ", f"{category or ''} {name or ''}".lower()).strip()
+    if not text:
+        return "other"
+    for keywords, slug in _CATEGORY_SLUG_RULES:
+        if any(re.search(rf"\b{re.escape(kw.replace('_', ' '))}\b", text) for kw in keywords):
+            return slug
+    raw_slug = re.sub(r"[^a-z0-9]+", "_", (category or "").lower()).strip("_")
+    return raw_slug or "other"
+
+
+def _use_postgres(db_path: Path = DB_PATH) -> str:
+    try:
+        if Path(db_path).resolve() == DB_PATH.resolve():
+            return pg_adapter.get_postgres_dsn()
+    except Exception:
+        pass
+    return ""
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
+def _connect(db_path: Path = DB_PATH):
+    dsn = _use_postgres(db_path)
+    if dsn:
+        return pg_adapter.PgConnWrapper(dsn)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(db_path), timeout=30)
     con.row_factory = sqlite3.Row
@@ -186,9 +250,23 @@ def _connect(db_path: Path = DB_PATH) -> sqlite3.Connection:
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
+    dsn = _use_postgres(db_path)
+    if dsn:
+        pg_adapter.init_pg_schema(dsn)
+        return
     con = _connect(db_path)
     try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(leads)").fetchall()}
+        if cols and "category_slug" not in cols:
+            con.execute("ALTER TABLE leads ADD COLUMN category_slug TEXT DEFAULT ''")
         con.executescript(_SCHEMA)
+        if not cols or "category_slug" not in cols:
+            rows = con.execute("SELECT id, category, name FROM leads WHERE category_slug = '' OR category_slug IS NULL").fetchall()
+            for r in rows:
+                con.execute(
+                    "UPDATE leads SET category_slug = ? WHERE id = ?",
+                    (normalize_category_slug(r["category"], r["name"]), r["id"]),
+                )
         con.commit()
     finally:
         con.close()
@@ -211,6 +289,8 @@ def _map_existing_email_status(raw_status: str) -> str:
     s = (raw_status or "").strip().lower()
     if s in ("deliverable", "verified"):
         return "verified"
+    if s in ("likely_valid", "likely valid"):
+        return "likely_valid"
     if s in ("risky",):
         return "risky"
     if s in ("invalid", "undeliverable", "rejected"):
@@ -239,6 +319,7 @@ def upsert_leads_from_rows(
             lead_id = compute_lead_id(row)
             city = str(row.get("City") or row.get("city") or "").strip()
             category = str(row.get("Category") or row.get("category") or "").strip()
+            category_slug = normalize_category_slug(category, name)
             address = str(row.get("Address") or row.get("address") or "").strip()
             website = str(row.get("Website") or row.get("website") or "").strip()
             phone_raw = str(row.get("Phone") or row.get("phone") or "").strip()
@@ -256,6 +337,7 @@ def upsert_leads_from_rows(
             if email and em_status != "invalid":
                 contact_status = {
                     "verified": "EMAIL_VERIFIED",
+                    "likely_valid": "EMAIL_LIKELY_VALID",
                     "risky": "EMAIL_RISKY",
                     "unverified": "EMAIL_UNVERIFIED",
                 }.get(em_status, "EMAIL_UNVERIFIED")
@@ -289,6 +371,7 @@ def upsert_leads_from_rows(
                     """
                     UPDATE leads SET
                         category = COALESCE(NULLIF(?, ''), category),
+                        category_slug = COALESCE(NULLIF(?, ''), category_slug),
                         address = COALESCE(NULLIF(?, ''), address),
                         website = COALESCE(NULLIF(?, ''), website),
                         phone_raw = COALESCE(NULLIF(?, ''), phone_raw),
@@ -315,6 +398,7 @@ def upsert_leads_from_rows(
                     """,
                     (
                         category,
+                        category_slug,
                         address,
                         website,
                         phone_raw,
@@ -347,19 +431,20 @@ def upsert_leads_from_rows(
                 con.execute(
                     """
                     INSERT INTO leads (
-                        id, name, normalized_name, category, city, address, website,
+                        id, name, normalized_name, category, category_slug, city, address, website,
                         phone_raw, phone_e164, phone_type, whatsapp_number, whatsapp_status,
                         whatsapp_source_url, primary_email, primary_email_status, contact_status,
                         quality_score, tier, score_breakdown_json, recommended_services_json,
                         outreach_priority, outreach_status, why, pitch, owner_name,
                         source, source_url, source_file, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lead_id,
                         name,
                         _norm_name(name),
                         category,
+                        category_slug,
                         city,
                         address,
                         website,
@@ -599,7 +684,7 @@ def list_leads(
     init_db(db_path)
     con = _connect(db_path)
     try:
-        rows = con.execute("SELECT * FROM leads ORDER BY quality_score DESC, updated_at DESC").fetchall()
+        rows = con.execute("SELECT * FROM leads ORDER BY created_at DESC, updated_at DESC, quality_score DESC").fetchall()
         email_rows = con.execute("SELECT * FROM lead_emails ORDER BY is_primary DESC, id ASC").fetchall()
     finally:
         con.close()
@@ -609,7 +694,18 @@ def list_leads(
         emails_by_lead.setdefault(er["lead_id"], []).append(dict(er))
 
     all_leads = [_hydrate_lead(r, emails_by_lead, sender_name=sender_name) for r in rows]
+    for l in all_leads:
+        if not l.get("category_slug"):
+            l["category_slug"] = normalize_category_slug(l.get("category", ""), l.get("name", ""))
     categories = sorted({l["category"] for l in all_leads if l.get("category")})
+    slug_counts: dict[str, int] = {}
+    for l in all_leads:
+        sl = l.get("category_slug") or "other"
+        slug_counts[sl] = slug_counts.get(sl, 0) + 1
+    category_slugs = [
+        {"slug": sl, "count": cnt}
+        for sl, cnt in sorted(slug_counts.items(), key=lambda x: (-x[1], x[0]))
+    ]
     cities = sorted({l["city"] for l in all_leads if l.get("city")})
 
     counts = {
@@ -631,7 +727,7 @@ def list_leads(
             continue
         if min_score and int(l.get("quality_score") or 0) < min_score:
             continue
-        if category and l.get("category") != category:
+        if category and l.get("category") != category and l.get("category_slug") != category:
             continue
         if city and l.get("city") != city:
             continue
@@ -665,7 +761,7 @@ def list_leads(
     return {
         "counts": counts,
         "leads": filtered,
-        "facets": {"categories": categories, "cities": cities},
+        "facets": {"categories": categories, "category_slugs": category_slugs, "cities": cities},
     }
 
 
@@ -741,13 +837,13 @@ def get_analytics(db_path: Path = DB_PATH) -> dict[str, Any]:
             for r in con.execute("SELECT outreach_priority, COUNT(*) FROM leads GROUP BY outreach_priority").fetchall()
         }
         by_source = [
-            {"source": r[0] or "unknown", "total": r[1], "with_email": r[2], "with_whatsapp": r[3]}
+            {"source": r["source"] or "unknown", "total": int(r["cnt"] or 0), "with_email": int(r["with_email"] or 0), "with_whatsapp": int(r["with_whatsapp"] or 0)}
             for r in con.execute(
                 """
-                SELECT source, COUNT(*),
-                       SUM(CASE WHEN primary_email != '' THEN 1 ELSE 0 END),
-                       SUM(CASE WHEN whatsapp_number != '' THEN 1 ELSE 0 END)
-                FROM leads GROUP BY source ORDER BY COUNT(*) DESC
+                SELECT source, COUNT(*) AS cnt,
+                       SUM(CASE WHEN primary_email != '' THEN 1 ELSE 0 END) AS with_email,
+                       SUM(CASE WHEN whatsapp_number != '' THEN 1 ELSE 0 END) AS with_whatsapp
+                FROM leads GROUP BY source ORDER BY cnt DESC
                 """
             ).fetchall()
         ]
@@ -890,7 +986,7 @@ def load_queue_db(db_path: Path = DB_PATH) -> list[dict[str, Any]]:
     init_db(db_path)
     con = _connect(db_path)
     try:
-        rows = con.execute("SELECT payload_json FROM outreach_queue ORDER BY rowid ASC").fetchall()
+        rows = con.execute("SELECT payload_json FROM outreach_queue ORDER BY updated_at ASC, scheduled_for_utc ASC").fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             try:
@@ -1266,5 +1362,121 @@ def list_smtp_events_since(
             (clean_sender, status, since_iso),
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+# ── App Settings & Structured Logs ────────────────────────────────────────────
+
+
+def load_settings_db(key: str = "studio_settings", *, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    init_db(db_path)
+    con = _connect(db_path)
+    try:
+        row = con.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
+        data = json.loads(row[0])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+    finally:
+        con.close()
+
+
+def save_settings_db(data: dict[str, Any], key: str = "studio_settings", *, db_path: Path = DB_PATH) -> None:
+    init_db(db_path)
+    now = _now_iso()
+    payload = json.dumps(data, ensure_ascii=False)
+    con = _connect(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (key, payload, now),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def add_app_log(
+    *,
+    level: str = "INFO",
+    module: str = "app",
+    action: str = "",
+    message: str,
+    recipient: str = "",
+    business: str = "",
+    status: str = "",
+    details: dict[str, Any] | None = None,
+    db_path: Path = DB_PATH,
+) -> None:
+    init_db(db_path)
+    now = _now_iso()
+    con = _connect(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO app_logs (
+                timestamp, level, module, action, recipient, business, status, message, details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now,
+                str(level or "INFO").upper()[:16],
+                str(module or "app")[:48],
+                str(action or "")[:64],
+                str(recipient or "")[:160],
+                str(business or "")[:160],
+                str(status or "")[:32],
+                str(message or "")[:1000],
+                json.dumps(details or {}, ensure_ascii=False)[:4000],
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def list_app_logs(
+    *,
+    module: str = "",
+    level: str = "",
+    limit: int = 200,
+    db_path: Path = DB_PATH,
+) -> list[dict[str, Any]]:
+    init_db(db_path)
+    lim = max(1, min(500, int(limit or 200)))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if module:
+        clauses.append("module = ?")
+        params.append(module)
+    if level:
+        clauses.append("UPPER(level) = ?")
+        params.append(level.upper())
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(lim)
+    con = _connect(db_path)
+    try:
+        rows = con.execute(
+            f"SELECT * FROM app_logs {where} ORDER BY id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["details"] = json.loads(d.pop("details_json", "{}") or "{}")
+            except Exception:
+                d["details"] = {}
+            out.append(d)
+        return out
     finally:
         con.close()

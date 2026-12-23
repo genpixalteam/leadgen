@@ -237,7 +237,8 @@ def run_daily(
     limit_override: int | None = None,
     enrich_cap_override: int | None = None,
     exclude_seen: bool = True,
-    email_only: bool = True,
+    email_only: bool = False,
+    no_qualify: bool = False,
     deep_contacts: bool = True,
     max_attempts: int = 4,
     dry_run: bool = False,
@@ -287,7 +288,13 @@ def run_daily(
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         city_slug = _slug(city.split(",")[0])
         cat_slug = _slug(category)
-        stem = EXPORTS_DIR / f"{city_slug}_{cat_slug}_{vertical}_{source}_{stamp}"
+        if source.lower() in ("multi", "all"):
+            sources_list = ["overture", "osm", "foursquare"]
+            source_slug = "multi"
+        else:
+            sources_list = [s.strip() for s in re.split(r"[\s,]+", source) if s.strip()] or ["overture"]
+            source_slug = "_".join(sources_list)
+        stem = EXPORTS_DIR / f"{city_slug}_{cat_slug}_{vertical}_{source_slug}_{stamp}"
 
         cmd = [
             sys.executable,
@@ -303,13 +310,15 @@ def run_daily(
         cmd.extend(
             [
                 "--sources",
-                source,
+                *sources_list,
                 "--limit",
                 str(limit),
                 "--enrich-cap",
                 str(enrich_cap),
             ]
         )
+        if no_qualify:
+            cmd.append("--no-qualify")
         if deep_contacts and enrich_cap > 0:
             cmd.append("--deep-contacts")
         if exclude_seen:

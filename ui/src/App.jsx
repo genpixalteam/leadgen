@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { apiJson, formatBatchName, getCategoryBucket } from "./services/api";
 import Sidebar from "./components/Sidebar";
 import GenerateModal from "./components/GenerateModal";
+import BulkReviewModal from "./components/BulkReviewModal";
 import LeadTable from "./components/LeadTable";
 import LeadDetailPane from "./components/LeadDetailPane";
 import OutreachHistory from "./pages/OutreachHistory";
@@ -11,6 +12,7 @@ import SettingsView from "./pages/SettingsView";
 export default function App() {
   const [tab, setTab] = useState("leads");
   const [showGenerateModal, setShowGenerateModal] = useState(false);
+  const [bulkModalMode, setBulkModalMode] = useState(null);
 
   const [config, setConfig] = useState(null);
   const [settings, setSettings] = useState(null);
@@ -55,6 +57,7 @@ export default function App() {
   const [genEnrichCap, setGenEnrichCap] = useState(100);
   const [genExcludeSeen, setGenExcludeSeen] = useState(true);
   const [genEmailOnly, setGenEmailOnly] = useState(false);
+  const [genNoQualify, setGenNoQualify] = useState(true);
 
   const [busy, setBusy] = useState("");
   const [genProgress, setGenProgress] = useState(null);
@@ -78,11 +81,12 @@ export default function App() {
       setActiveIndex(first ? first.index : null);
       const initialDrafts = {};
       for (const l of data.leads || []) {
+        const isCleanDefault = !l.needs_review && (!l.warnings || l.warnings.length === 0);
         initialDrafts[l.index] = {
           subject: l.default_subject,
           body: l.default_body,
           gemini: false,
-          approved: false,
+          approved: isCleanDefault,
         };
       }
       setDraftsByIndex(initialDrafts);
@@ -91,10 +95,36 @@ export default function App() {
     }
   }
 
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function refreshAll(preferFile) {
-    const target = preferFile !== undefined ? preferFile : selectedFile || "__all__";
+    const target = "__all__";
     setSelectedFile(target);
-    const leadsPromise = target ? loadFileLeads(target) : Promise.resolve();
+    const leadsPromise = loadFileLeads(target);
 
     const [cfg, setRes, exp, rot, log, qRes, supRes, quotaRes] = await Promise.all([
       apiJson("/api/config"),
@@ -122,13 +152,21 @@ export default function App() {
     loadAnalytics();
   }, []);
 
-  const availableCategories = useMemo(() => {
-    const s = new Set();
+  const categoryCounts = useMemo(() => {
+    const countsMap = {};
     for (const l of leadsData.leads || []) {
-      s.add(getCategoryBucket(l));
+      const slug = getCategoryBucket(l);
+      countsMap[slug] = (countsMap[slug] || 0) + 1;
     }
-    return Array.from(s).sort();
+    return Object.entries(countsMap)
+      .map(([slug, count]) => ({ slug, count }))
+      .sort((a, b) => b.count - a.count || a.slug.localeCompare(b.slug));
   }, [leadsData.leads]);
+
+  const availableCategories = useMemo(
+    () => categoryCounts.map((c) => c.slug),
+    [categoryCounts]
+  );
 
   const filteredLeads = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -138,7 +176,7 @@ export default function App() {
       if (filterMode === "excluded" && l.eligible) return false;
       if (filterMode === "sent" && l.excluded_reason !== "already_sent") return false;
       if (filterMode === "has_email" && !l.email) return false;
-      if (filterMode === "verified_email" && !["deliverable", "verified"].includes((l.email_status || "").toLowerCase())) return false;
+      if (filterMode === "verified_email" && !["deliverable", "verified", "likely_valid", "likely valid"].includes((l.email_status || "").toLowerCase())) return false;
       if (filterMode === "email_and_whatsapp" && (!l.email || !l.whatsapp_number)) return false;
       if (filterMode === "no_email" && l.email) return false;
       if (filterMode === "has_whatsapp" && !l.whatsapp_number) return false;
@@ -188,7 +226,7 @@ export default function App() {
     const controller = new AbortController();
     const delayMs = renderedPreview.leadIndex === activeLead.index ? 150 : 0;
     const timer = setTimeout(() => {
-      apiJson("/api/render-email", {
+      apiJson("/api/render-preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
@@ -235,6 +273,32 @@ export default function App() {
     }
   }
 
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function queueApprovedLeads() {
     const selected = (leadsData.leads || []).filter((l) => checkedIndices.has(l.index));
     const approvedList = selected.filter((l) => draftsByIndex[l.index]?.approved && !l.needs_review);
@@ -263,8 +327,35 @@ export default function App() {
           })),
         }),
       });
-      setNotice({ type: "success", text: `Scheduled ${res.added} email(s).` });
+      const queuedCount = Array.isArray(res.queued) ? res.queued.length : 0;
+      setNotice({ type: "success", text: `Scheduled ${queuedCount} email(s).` });
       await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
     } catch (err) {
       setNotice({ type: "error", text: err.message });
     } finally {
@@ -283,7 +374,7 @@ export default function App() {
       setNotice({ type: "error", text: "Select at least one lead first." });
       return;
     }
-    setBusy(isTest ? "Sending test email..." : `Sending ${targetList.length} email(s)...`);
+    setBusy(`Sending ${targetList.length} email(s)...`);
     try {
       const res = await apiJson("/api/send", {
         method: "POST",
@@ -325,6 +416,156 @@ export default function App() {
     }
   }
 
+  async function sendSingleLead(lead) {
+    if (!lead || lead.needs_review) return;
+    setBusy(`Sending email to ${lead.short_name || lead.business}...`);
+    try {
+      const draft = draftsByIndex[lead.index] || {};
+      const res = await apiJson("/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_file: selectedFile,
+          delay: 0,
+          test_to: "",
+          leads: [
+            {
+              business: lead.business,
+              short_name: lead.short_name,
+              email: lead.email,
+              category: lead.category,
+              city: lead.city,
+              tier: lead.tier,
+              subject: draft.subject || lead.default_subject,
+              body: draft.body || lead.default_body,
+              approved: true,
+            },
+          ],
+        }),
+      });
+      const r = res.results?.[0] || {};
+      setNotice({
+        type: r.status === "failed" ? "error" : "success",
+        text:
+          r.status === "failed"
+            ? `Failed: ${r.error}`
+            : res.dry_run
+              ? `[Test Mode] Simulated send to ${lead.email}.`
+              : `Sent email to ${lead.email}.`,
+      });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function confirmBulkAction(readyLeads) {
+    if (!readyLeads.length) return;
+    const mode = bulkModalMode;
+    setBulkModalMode(null);
+    if (mode === "queue") {
+      setBusy(`Scheduling ${readyLeads.length} email(s)...`);
+      try {
+        const res = await apiJson("/api/queue/enqueue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source_file: selectedFile,
+            leads: readyLeads.map((l) => ({
+              business: l.business,
+              short_name: l.short_name,
+              email: l.email,
+              category: l.category,
+              industry: l.industry,
+              city: l.city,
+              tier: l.tier,
+              subject: draftsByIndex[l.index]?.subject || l.default_subject,
+              body: draftsByIndex[l.index]?.body || l.default_body,
+              approved: true,
+            })),
+          }),
+        });
+        const queuedCount = Array.isArray(res.queued) ? res.queued.length : 0;
+        setNotice({ type: "success", text: `Scheduled ${queuedCount} email(s).` });
+        await refreshAll(selectedFile);
+      } catch (err) {
+        setNotice({ type: "error", text: err.message });
+      } finally {
+        setBusy("");
+      }
+      return;
+    }
+
+    setBusy(`Sending ${readyLeads.length} email(s)...`);
+    try {
+      const res = await apiJson("/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_file: selectedFile,
+          delay: Number(delaySec) || 15,
+          test_to: "",
+          leads: readyLeads.map((l) => ({
+            business: l.business,
+            short_name: l.short_name,
+            email: l.email,
+            category: l.category,
+            city: l.city,
+            tier: l.tier,
+            subject: draftsByIndex[l.index]?.subject || l.default_subject,
+            body: draftsByIndex[l.index]?.body || l.default_body,
+            approved: true,
+          })),
+        }),
+      });
+      const results = res.results || [];
+      const okCount = results.filter((r) => r.status !== "failed").length;
+      const failCount = results.length - okCount;
+      const firstErr = results.find((r) => r.status === "failed" && r.error)?.error || "";
+      setNotice({
+        type: failCount > 0 ? "error" : "success",
+        text: res.dry_run
+          ? `[Test Mode] Simulated ${okCount} email(s), failed ${failCount}.${firstErr ? ` (${firstErr})` : ""}`
+          : failCount > 0
+            ? `Sent ${okCount} email(s), failed ${failCount}.${firstErr ? ` (${firstErr})` : ""}`
+            : `Sent ${okCount} email(s).`,
+      });
+      await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function enrichSingleLead(leadId) {
     if (!leadId) return;
     setBusy("Checking website for emails & WhatsApp...");
@@ -340,6 +581,32 @@ export default function App() {
         text: updated?.primary_email
           ? `Found email: ${updated.primary_email}`
           : "Website check complete.",
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
       });
       await loadFileLeads(selectedFile);
       await loadAnalytics();
@@ -390,6 +657,32 @@ export default function App() {
     }
   }
 
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function deleteSentLogEntry(entry, deleteAll = false) {
     const msg = deleteAll ? "Delete ALL sent history?" : `Remove ${entry.email} from sent history?`;
     if (!window.confirm(msg)) return;
@@ -401,6 +694,32 @@ export default function App() {
         body: JSON.stringify(deleteAll ? { all: true } : { timestamp: entry.timestamp, email: entry.email }),
       });
       await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
     } catch (err) {
       setNotice({ type: "error", text: err.message });
     } finally {
@@ -428,6 +747,7 @@ export default function App() {
           enrich_cap: Number(genEnrichCap) || 100,
           exclude_seen: genExcludeSeen,
           email_only: genEmailOnly,
+          no_qualify: genNoQualify,
         }),
       });
       let res = startRes;
@@ -444,9 +764,12 @@ export default function App() {
           }
         }
       }
-      const fileName = res.xlsx ? res.xlsx.split(/[\\/]/).pop() : "";
-      setNotice({ type: "success", text: `Found ${res.lead_count} leads (${res.category} in ${res.city}).` });
-      await refreshAll(fileName);
+      const resolvedCatSlug = res.category ? res.category.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") : "";
+      setNotice({ type: "success", text: `Found ${res.lead_count} leads (${res.category} in ${res.city}) and saved to database.` });
+      await refreshAll("__all__");
+      if (resolvedCatSlug) {
+        setCategoryFilter(resolvedCatSlug);
+      }
       setTab("leads");
     } catch (err) {
       setNotice({ type: "error", text: err.message });
@@ -465,6 +788,32 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       await refreshAll(selectedFile);
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
     } catch (err) {
       setNotice({ type: "error", text: err.message });
     } finally {
@@ -491,6 +840,32 @@ export default function App() {
     }
   }
 
+  async function enrichBatchLeads(leadIds) {
+    if (!leadIds || leadIds.length === 0) {
+      setNotice({ type: "error", text: "No businesses with a website in this view need email discovery." });
+      return;
+    }
+    setBusy(`Checking ${leadIds.length} website(s) for missing emails...`);
+    try {
+      const res = await apiJson("/api/crm/enrich", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lead_ids: leadIds }),
+      });
+      const foundCount = (res.enriched || []).filter((l) => Boolean(l.primary_email)).length;
+      setNotice({
+        type: "success",
+        text: `Checked ${leadIds.length} website(s). Found/updated ${foundCount} email(s).`,
+      });
+      await loadFileLeads(selectedFile);
+      await loadAnalytics();
+    } catch (err) {
+      setNotice({ type: "error", text: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
   const filterCounts = useMemo(() => {
     const list = leadsData.leads || [];
     return {
@@ -498,7 +873,7 @@ export default function App() {
       total: list.length,
       has_email: list.filter((l) => Boolean(l.email)).length,
       verified_email: list.filter((l) =>
-        ["deliverable", "verified"].includes((l.email_status || "").toLowerCase())
+        ["deliverable", "verified", "likely_valid", "likely valid"].includes((l.email_status || "").toLowerCase())
       ).length,
       email_and_whatsapp: list.filter((l) => Boolean(l.email && l.whatsapp_number)).length,
       high_quality: list.filter((l) => Number(l.quality_score || 0) >= 70).length,
@@ -518,16 +893,15 @@ export default function App() {
         config={config}
         queueData={queueData}
         quotaData={quotaData}
-        exportsList={exportsList}
-        selectedFile={selectedFile}
+        categoryCounts={categoryCounts}
+        categoryFilter={categoryFilter}
+        totalLeadsCount={(leadsData.leads || []).length}
         busy={busy}
         onOpenGenerate={() => setShowGenerateModal(true)}
-        onSelectExport={(name) => {
-          setSelectedFile(name);
-          loadFileLeads(name).catch((e) => setNotice({ type: "error", text: e.message }));
+        onSelectCategory={(slug) => {
+          setCategoryFilter(slug);
+          setTab("leads");
         }}
-        onDeleteExport={(name) => deleteExportFile(name, false)}
-        onDeleteAllExports={() => deleteExportFile("", true)}
       />
 
       <main className="main">
@@ -537,7 +911,7 @@ export default function App() {
               Leads
             </button>
             <button className={`btn ${tab === "history" ? "active" : ""}`} onClick={() => setTab("history")}>
-              Outreach History {scheduledCount > 0 ? `(${scheduledCount})` : ""}
+              Outbox &amp; Replies {scheduledCount > 0 ? `(${scheduledCount})` : ""}
             </button>
             <button className={`btn ${tab === "analytics" ? "active" : ""}`} onClick={() => { setTab("analytics"); loadAnalytics(); }}>
               Analytics
@@ -546,13 +920,15 @@ export default function App() {
               Settings
             </button>
           </div>
-          {selectedFile && (
-            <div className="stats" style={{ fontSize: 12 }}>
-              <span title={selectedFile}>
-                Batch: <strong>{formatBatchName(selectedFile)}</strong>
-              </span>
-            </div>
-          )}
+          <div className="stats" style={{ fontSize: 12 }}>
+            <span>
+              {categoryFilter ? (
+                <>Category: <strong>{categoryFilter.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())} Leads</strong></>
+              ) : (
+                <>Showing <strong>All Leads</strong> (newest first)</>
+              )}
+            </span>
+          </div>
         </div>
 
         {busy && (
@@ -625,6 +1001,9 @@ export default function App() {
                 setWaDraftOverride("");
               }}
               onOpenGenerate={() => setShowGenerateModal(true)}
+              onEnrichBatch={enrichBatchLeads}
+              onBulkSend={() => setBulkModalMode("send")}
+              onBulkQueue={() => setBulkModalMode("queue")}
             />
             <LeadDetailPane
               activeLead={activeLead}
@@ -637,14 +1016,10 @@ export default function App() {
               subjLen={subjLen}
               wordCount={wordCount}
               busy={busy}
-              delaySec={delaySec}
-              setDelaySec={setDelaySec}
               testTo={testTo}
               setTestTo={setTestTo}
-              checkedCount={checkedIndices.size}
               onCustomizeWithGemini={customizeActiveWithGemini}
-              onQueueApproved={queueApprovedLeads}
-              onSendNow={() => sendSelectedNow(false)}
+              onSendSingle={() => sendSingleLead(activeLead)}
               onSendTest={() => sendSelectedNow(true)}
               onEnrichLead={enrichSingleLead}
               onMarkStatus={markLeadStatus}
@@ -714,6 +1089,26 @@ export default function App() {
         )}
       </main>
 
+      <BulkReviewModal
+        open={Boolean(bulkModalMode)}
+        mode={bulkModalMode}
+        onClose={() => setBulkModalMode(null)}
+        selectedLeads={(leadsData.leads || []).filter((l) => checkedIndices.has(l.index))}
+        draftsByIndex={draftsByIndex}
+        liveSendingEnabled={Boolean(settings?.live_sending_enabled)}
+        delaySec={delaySec}
+        setDelaySec={setDelaySec}
+        busy={busy}
+        onExcludeLead={(idx) =>
+          setCheckedIndices((prev) => {
+            const next = new Set(prev);
+            next.delete(idx);
+            return next;
+          })
+        }
+        onConfirm={confirmBulkAction}
+      />
+
       <GenerateModal
         open={showGenerateModal}
         onClose={() => setShowGenerateModal(false)}
@@ -739,6 +1134,8 @@ export default function App() {
         setGenExcludeSeen={setGenExcludeSeen}
         genEmailOnly={genEmailOnly}
         setGenEmailOnly={setGenEmailOnly}
+        genNoQualify={genNoQualify}
+        setGenNoQualify={setGenNoQualify}
         onGenerate={generateDailyBatch}
       />
     </div>
